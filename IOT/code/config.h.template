@@ -1,0 +1,37 @@
+/*
+ * WiFi Configuration File Template
+ *
+ * SETUP INSTRUCTIONS:
+ * 1. Copy this file and rename it to "config.h" in the same directory
+ * 2. Edit config.h and replace YOUR_WIFI_SSID and YOUR_WIFI_PASSWORD
+ * 3. Upload the sketch to your ESP32
+ * 4. Never commit config.h to version control (it's in .gitignore)
+ */
+
+#ifndef CONFIG_H
+#define CONFIG_H
+
+// WiFi credentials
+#define WIFI_SSID     "YOUR_WIFI_SSID"       // Replace with your WiFi network name
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"   // Replace with your WiFi password
+
+// Optional: Device settings
+#define DEVICE_NAME   "PetFeeder"            // Friendly name for your device
+
+// Optional: Timezone settings (in seconds from UTC)
+// Examples:
+// UTC: 0
+// EST (UTC-5): -18000
+// PST (UTC-8): -28800
+// CET (UTC+1): 3600
+// JST (UTC+9): 32400
+#define TIMEZONE_OFFSET 0
+
+// Optional: NTP Server
+// You can use:
+// - pool.ntp.org (default, worldwide)
+// - time.nist.gov (USA)
+// - time.google.com
+#define NTP_SERVER "pool.ntp.org"
+
+#endif  // CONFIG_H

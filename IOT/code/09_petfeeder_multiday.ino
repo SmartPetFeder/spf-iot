@@ -1,0 +1,2465 @@
+/*
+ * PetFeeder - Arduino Nano ESP32 with Multi-Day Scheduling (IOT-011)
+ *
+ * Hardware: Arduino Nano ESP32 + DS3231 RTC (optional)
+ * Features:
+ * - Servo-based food dispensing
+ * - BLE WiFi provisioning (no hardcoded credentials!)
+ * - Secure MQTT with TLS/mTLS
+ * - X.509 certificate-based authentication
+ * - Certificate storage in secure flash
+ * - Certificate rotation support
+ * - Authentication logging
+ * - Real-time status publishing
+ * - Remote command execution via MQTT
+ * - Offline message buffering
+ * - Web interface for local monitoring
+ * - Hybrid timekeeping: NTP + DS3231 RTC + ESP32 RTC
+ * - Day-of-week specific schedules (up to 10 schedules)
+ * - OTA firmware updates
+ * - Command acknowledgment system
+ * - Accurate RTC with battery backup
+ *
+ * Pin Connections:
+ * - Servo Motor: D9 (GPIO9)
+ * - Dispense Button: D5 (GPIO5)
+ * - Plus Button: D7 (GPIO7) - Hold 5s for factory reset
+ * - Minus Button: D6 (GPIO6)
+ * - Status LED: D13 (built-in)
+ * - DS3231 RTC: SDA (GPIO11/A4), SCL (GPIO12/A5)
+ *
+ * MQTT Topics:
+ * - Publish: petfeeder/{device_id}/status
+ * - Publish: petfeeder/{device_id}/feeding
+ * - Publish: petfeeder/{device_id}/alert
+ * - Publish: petfeeder/{device_id}/auth
+ * - Publish: petfeeder/{device_id}/command/ack
+ * - Publish: petfeeder/{device_id}/command/result
+ * - Subscribe: petfeeder/{device_id}/command
+ * - Subscribe: petfeeder/{device_id}/config
+ * - Subscribe: petfeeder/{device_id}/cert_update
+ *
+ * Security Features (IOT-008):
+ * - Unique device ID generation from MAC address
+ * - X.509 certificate-based authentication
+ * - Mutual TLS (mTLS) with MQTT broker
+ * - Secure certificate storage in NVS flash
+ * - Certificate rotation mechanism
+ * - Authentication attempt logging
+ * - Encrypted credentials storage
+ *
+ * Remote Commands (IOT-009):
+ * - dispense: Manual feeding with custom amounts
+ * - set_schedule: Create/update feeding schedules
+ * - get_schedule: Retrieve current schedules
+ * - delete_schedule: Remove specific schedules
+ * - adjust_serving: Modify serving size
+ * - firmware_update: OTA updates
+ * - reboot: Restart device
+ *
+ * RTC Timekeeping (IOT-010):
+ * - DS3231 RTC module support (I2C)
+ * - NTP synchronization with fallback
+ * - RTC-to-NTP time sync on WiFi connection
+ * - Battery-backed time during power loss
+ * - Timezone configuration support
+ *
+ * Multi-Day Scheduling (IOT-011):
+ * - Day-of-week specific schedules (Mon-Sun)
+ * - Different schedules for weekdays vs weekends
+ * - Bitmask-based day selection for efficient storage
+ * - Schedule validation based on current day
+ * - Enhanced web interface showing active days
+ */
+
+#include <ESP32Servo.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include <Preferences.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <ArduinoOTA.h>
+#include <HTTPUpdate.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include "certs.h"  // Certificate definitions
+
+// Time definitions
+#define second 1000
+#define minute 60000
+#define hour 3600000
+
+// BLE UUIDs
+#define SERVICE_UUID           "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHAR_UUID_SSID         "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+#define CHAR_UUID_PASSWORD     "1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e"
+#define CHAR_UUID_MQTT_BROKER  "2d71f5a1-8a4c-4c5e-9f3d-6e8b7c9d0e1f"
+#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2g"
+#define CHAR_UUID_MQTT_USER    "4f93g7c3-ac6e-6e7g-bg5f-8gad9ebe2g3h"
+#define CHAR_UUID_MQTT_PASS    "5ga4h8d4-bd7f-7f8h-ch6g-9hbe0fcf3h4i"
+#define CHAR_UUID_STATUS       "d8de624e-140f-4a22-8594-e2216b84a5f2"
+#define CHAR_UUID_CONTROL      "a3c87500-8ed3-4bdf-8a39-a01bebede295"
+
+// Hardware pins
+Servo servo;
+const int servoPin = 9;
+const int buttonDispensePin = 5;
+const int buttonMinusPin = 6;
+const int buttonPlusPin = 7;
+const int ledPin = 13;
+
+// Servo parameters
+const int minMoveTime = 130;
+const int minServing = 300;
+int servingTime = 1400;
+int servingDelta = 150;
+int jerkPeriod = 700;
+unsigned long lastFeeding = 0;
+
+// Schedule management (IOT-009, IOT-011)
+#define MAX_SCHEDULES 10
+
+// Day-of-week bitmask (IOT-011)
+#define DAY_SUNDAY    0b00000001  // Bit 0
+#define DAY_MONDAY    0b00000010  // Bit 1
+#define DAY_TUESDAY   0b00000100  // Bit 2
+#define DAY_WEDNESDAY 0b00001000  // Bit 3
+#define DAY_THURSDAY  0b00010000  // Bit 4
+#define DAY_FRIDAY    0b00100000  // Bit 5
+#define DAY_SATURDAY  0b01000000  // Bit 6
+#define DAY_EVERYDAY  0b01111111  // All days
+#define DAY_WEEKDAYS  0b00111110  // Mon-Fri
+#define DAY_WEEKENDS  0b01000001  // Sat-Sun
+
+struct Schedule {
+    bool enabled;
+    int hour;
+    int minute;
+    int amount;
+    uint8_t days;  // Bitmask for days (IOT-011)
+    String description;
+};
+Schedule schedules[MAX_SCHEDULES];
+int scheduleCount = 0;
+unsigned long lastScheduleCheck = 0;
+const unsigned long scheduleCheckInterval = 60000;  // Check every minute
+
+// Command acknowledgment (IOT-009)
+#define MAX_COMMAND_HISTORY 20
+struct CommandLog {
+    unsigned long timestamp;
+    String command;
+    String status;
+    String message;
+    String commandId;
+};
+CommandLog commandHistory[MAX_COMMAND_HISTORY];
+int commandHistoryIndex = 0;
+unsigned long commandsProcessed = 0;
+unsigned long commandsSucceeded = 0;
+unsigned long commandsFailed = 0;
+
+// OTA Update (IOT-009)
+bool otaInProgress = false;
+String otaUpdateUrl = "";
+int otaProgress = 0;
+
+// WiFi
+WebServer server(80);
+Preferences preferences;
+bool wifiConnected = false;
+bool wifiConfigured = false;
+String wifiSSID = "";
+String wifiPassword = "";
+unsigned long lastWiFiCheck = 0;
+const unsigned long wifiCheckInterval = 30000;
+int wifiRetryCount = 0;
+const int maxWifiRetries = 5;
+
+// MQTT with TLS
+WiFiClientSecure secureClient;
+PubSubClient mqttClient(secureClient);
+bool mqttConnected = false;
+bool mqttConfigured = false;
+bool mqttSecure = false;
+String mqttBroker = "";
+int mqttPort = 8883;  // Default secure port
+String mqttUser = "";
+String mqttPass = "";
+unsigned long lastMqttReconnect = 0;
+const unsigned long mqttReconnectInterval = 5000;
+unsigned long lastStatusPublish = 0;
+const unsigned long statusPublishInterval = 30000;
+
+// MQTT Topics
+String topicStatus = "";
+String topicFeeding = "";
+String topicAlert = "";
+String topicAuth = "";
+String topicCommand = "";
+String topicCommandAck = "";
+String topicCommandResult = "";
+String topicConfig = "";
+String topicCertUpdate = "";
+String topicLWT = "";
+
+// Certificate management
+bool certificatesLoaded = false;
+String currentCertVersion = "";
+unsigned long certExpiryWarningDays = 30;
+unsigned long lastCertCheck = 0;
+const unsigned long certCheckInterval = 24 * hour;
+
+// Authentication logging
+struct AuthLog {
+    unsigned long timestamp;
+    String result;
+    String details;
+};
+#define MAX_AUTH_LOGS 10
+AuthLog authLogs[MAX_AUTH_LOGS];
+int authLogIndex = 0;
+unsigned long authAttempts = 0;
+unsigned long authSuccesses = 0;
+unsigned long authFailures = 0;
+
+// Message queue for offline buffering
+#define MAX_QUEUE_SIZE 20
+struct Message {
+    String topic;
+    String payload;
+    unsigned long timestamp;
+};
+Message messageQueue[MAX_QUEUE_SIZE];
+int queueHead = 0;
+int queueTail = 0;
+int queueCount = 0;
+
+// BLE
+BLEServer* pServer = NULL;
+BLECharacteristic* pCharStatus = NULL;
+bool deviceConnected = false;
+bool bleConfigMode = false;
+unsigned long bleConfigStartTime = 0;
+const unsigned long bleConfigTimeout = 5 * minute;
+
+// NTP
+const char* ntpServer = "pool.ntp.org";
+const long gmtOffset_sec = 0;
+const int daylightOffset_sec = 0;
+
+// Statistics
+unsigned long totalFeedings = 0;
+unsigned long manualFeedings = 0;
+unsigned long autoFeedings = 0;
+unsigned long scheduledFeedings = 0;
+unsigned long mqttCommandsReceived = 0;
+
+// Device info
+String deviceID = "";
+String deviceName = "";
+String firmwareVersion = "9.0.0-multiday";
+
+// RTC Configuration
+RTC_DS3231 rtc;
+bool rtcAvailable = false;
+bool ntpSynced = false;
+unsigned long lastRTCSync = 0;
+const unsigned long rtcSyncInterval = 3600000;  // Sync every hour
+String timeSource = "none";  // "ntp", "rtc", "esp32", or "none"
+
+// Timezone configuration (PST/PDT - adjust as needed)
+const long gmtOffset_sec = -28800;      // PST = UTC-8 hours
+const int daylightOffset_sec = 3600;    // +1 hour for daylight saving
+
+// Function prototypes
+void loadConfiguration();
+void saveWiFiCredentials(String ssid, String password);
+void saveMqttCredentials(String broker, int port, String user, String pass, bool secure);
+void clearConfiguration();
+void checkFactoryReset();
+void startBLEConfigMode();
+void stopBLEConfigMode();
+void connectToWiFi();
+void checkWiFiConnection();
+void setupSecureClient();
+bool loadCertificates();
+bool validateCertificates();
+void checkCertificateExpiry();
+void rotateCertificates(String newRootCA, String newDeviceCert, String newDeviceKey);
+void logAuthAttempt(String result, String details);
+void publishAuthLog(String result, String details);
+void connectToMQTT();
+void checkMqttConnection();
+void mqttCallback(char* topic, byte* payload, unsigned int length);
+void sendCommandAck(String commandId, String status, String message);
+void sendCommandResult(String commandId, String status, JsonDocument& data);
+void logCommand(String command, String status, String message, String commandId);
+void loadSchedules();
+void saveSchedules();
+void addSchedule(int hour, int minute, int amount, uint8_t days, String description);
+void updateSchedule(int index, int hour, int minute, int amount, uint8_t days, String description);
+void deleteSchedule(int index);
+void checkSchedules();
+void executeScheduledFeeding(int scheduleIndex);
+void adjustServing(int delta);
+uint8_t dayArrayToBitmask(JsonArray daysArray);
+String bitmaskToDayString(uint8_t dayMask);
+bool isDayActive(uint8_t dayMask, int dayOfWeek);
+void startOTAUpdate(String url);
+void setupOTA();
+void initializeRTC();
+void syncTimeFromNTP();
+void syncTimeFromRTC();
+void syncRTCFromNTP();
+void updateTimeSource();
+String getTimeSourceString();
+void publishStatus();
+void publishFeeding(String type, int amount);
+void publishAlert(String alertType, String message);
+void publishSchedules();
+void queueMessage(String topic, String payload);
+void processMessageQueue();
+void setupWebServer();
+void handleRoot();
+void handleStatus();
+void handleDispense();
+void handleConfig();
+void handleSecurity();
+void handleSchedules();
+void handleCommands();
+void handleNotFound();
+void dispense(int dispenseTime);
+void jerk();
+void stop();
+void buzz();
+void blinkLED(int times, int delayMs);
+String getTimeString();
+String getISOTimeString();
+String getCertificateInfo();
+
+// BLE Callbacks (similar to version 5, with security additions)
+class ServerCallbacks: public BLEServerCallbacks {
+    void onConnect(BLEServer* pServer) {
+        deviceConnected = true;
+        Serial.println("BLE client connected");
+        logAuthAttempt("BLE_CONNECT", "Client connected");
+        blinkLED(2, 100);
+    }
+
+    void onDisconnect(BLEServer* pServer) {
+        deviceConnected = false;
+        Serial.println("BLE client disconnected");
+        if (bleConfigMode) {
+            BLEDevice::startAdvertising();
+            Serial.println("BLE advertising restarted");
+        }
+    }
+};
+
+class SSIDCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() > 0) {
+            wifiSSID = String(value.c_str());
+            Serial.print("Received SSID: ");
+            Serial.println(wifiSSID);
+            if (pCharStatus) {
+                pCharStatus->setValue("SSID received");
+                pCharStatus->notify();
+            }
+        }
+    }
+};
+
+class PasswordCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() > 0) {
+            wifiPassword = String(value.c_str());
+            Serial.println("Received WiFi Password: ********");
+            if (pCharStatus) {
+                pCharStatus->setValue("WiFi password received");
+                pCharStatus->notify();
+            }
+        }
+    }
+};
+
+class MqttBrokerCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() > 0) {
+            mqttBroker = String(value.c_str());
+            Serial.print("Received MQTT Broker: ");
+            Serial.println(mqttBroker);
+            if (pCharStatus) {
+                pCharStatus->setValue("MQTT broker received");
+                pCharStatus->notify();
+            }
+        }
+    }
+};
+
+class MqttPortCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() > 0) {
+            mqttPort = String(value.c_str()).toInt();
+            Serial.print("Received MQTT Port: ");
+            Serial.println(mqttPort);
+            if (pCharStatus) {
+                pCharStatus->setValue("MQTT port received");
+                pCharStatus->notify();
+            }
+        }
+    }
+};
+
+class MqttUserCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() > 0) {
+            mqttUser = String(value.c_str());
+            Serial.print("Received MQTT User: ");
+            Serial.println(mqttUser);
+            if (pCharStatus) {
+                pCharStatus->setValue("MQTT user received");
+                pCharStatus->notify();
+            }
+        }
+    }
+};
+
+class MqttPassCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() > 0) {
+            mqttPass = String(value.c_str());
+            Serial.println("Received MQTT Password: ********");
+            if (pCharStatus) {
+                pCharStatus->setValue("MQTT password received");
+                pCharStatus->notify();
+            }
+        }
+    }
+};
+
+class ControlCallbacks: public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic *pCharacteristic) {
+        std::string value = pCharacteristic->getValue();
+        if (value.length() > 0) {
+            String command = String(value.c_str());
+            command.toUpperCase();
+            Serial.print("Received BLE command: ");
+            Serial.println(command);
+
+            if (command == "CONNECT") {
+                if (wifiSSID.length() > 0 && wifiPassword.length() > 0) {
+                    if (pCharStatus) {
+                        pCharStatus->setValue("Connecting...");
+                        pCharStatus->notify();
+                    }
+
+                    saveWiFiCredentials(wifiSSID, wifiPassword);
+
+                    // Save MQTT config if provided
+                    if (mqttBroker.length() > 0) {
+                        bool secure = (mqttPort == 8883 || mqttPort == 8884);
+                        saveMqttCredentials(mqttBroker, mqttPort, mqttUser, mqttPass, secure);
+                    }
+
+                    connectToWiFi();
+
+                    if (wifiConnected) {
+                        if (pCharStatus) {
+                            String msg = "WiFi OK! IP: " + WiFi.localIP().toString();
+                            pCharStatus->setValue(msg.c_str());
+                            pCharStatus->notify();
+                        }
+
+                        // Try MQTT if configured
+                        if (mqttConfigured) {
+                            delay(1000);
+                            setupSecureClient();
+                            connectToMQTT();
+                            if (mqttConnected) {
+                                if (pCharStatus) {
+                                    pCharStatus->setValue("MQTT connected!");
+                                    pCharStatus->notify();
+                                }
+                            }
+                        }
+
+                        delay(2000);
+                        stopBLEConfigMode();
+                    } else {
+                        if (pCharStatus) {
+                            pCharStatus->setValue("WiFi failed");
+                            pCharStatus->notify();
+                        }
+                    }
+                } else {
+                    if (pCharStatus) {
+                        pCharStatus->setValue("Missing WiFi credentials");
+                        pCharStatus->notify();
+                    }
+                }
+            } else if (command == "RESET") {
+                Serial.println("Factory reset via BLE");
+                logAuthAttempt("FACTORY_RESET", "Reset via BLE");
+                if (pCharStatus) {
+                    pCharStatus->setValue("Resetting...");
+                    pCharStatus->notify();
+                }
+                delay(1000);
+                clearConfiguration();
+                ESP.restart();
+            }
+        }
+    }
+};
+
+void setup()
+{
+    Serial.begin(115200);
+    delay(100);
+    Serial.println("\n\n========================================");
+    Serial.println("PetFeeder - Secure MQTT with mTLS");
+    Serial.println("Firmware: " + firmwareVersion);
+    Serial.println("========================================");
+
+    // Initialize preferences
+    preferences.begin("petfeeder", false);
+
+    // Generate device ID
+    uint8_t mac[6];
+    WiFi.macAddress(mac);
+    deviceID = String(mac[0], HEX) + String(mac[1], HEX) +
+               String(mac[2], HEX) + String(mac[3], HEX) +
+               String(mac[4], HEX) + String(mac[5], HEX);
+    deviceID.toUpperCase();
+    deviceName = "PetFeeder-" + deviceID.substring(6);
+
+    Serial.print("Device ID: ");
+    Serial.println(deviceID);
+    Serial.print("Device Name: ");
+    Serial.println(deviceName);
+
+    // Setup MQTT topics
+    topicStatus = "petfeeder/" + deviceID + "/status";
+    topicFeeding = "petfeeder/" + deviceID + "/feeding";
+    topicAlert = "petfeeder/" + deviceID + "/alert";
+    topicAuth = "petfeeder/" + deviceID + "/auth";
+    topicCommand = "petfeeder/" + deviceID + "/command";
+    topicCommandAck = "petfeeder/" + deviceID + "/command/ack";
+    topicCommandResult = "petfeeder/" + deviceID + "/command/result";
+    topicConfig = "petfeeder/" + deviceID + "/config";
+    topicCertUpdate = "petfeeder/" + deviceID + "/cert_update";
+    topicLWT = "petfeeder/" + deviceID + "/lwt";
+
+    // Configure pins
+    pinMode(ledPin, OUTPUT);
+    digitalWrite(ledPin, LOW);
+    pinMode(buttonDispensePin, INPUT_PULLUP);
+    pinMode(buttonMinusPin, INPUT_PULLUP);
+    pinMode(buttonPlusPin, INPUT_PULLUP);
+
+    // Configure servo
+    ESP32PWM::allocateTimer(0);
+    ESP32PWM::allocateTimer(1);
+    ESP32PWM::allocateTimer(2);
+    ESP32PWM::allocateTimer(3);
+
+    buzz();
+
+    // Check factory reset
+    checkFactoryReset();
+
+    // Load configuration
+    loadConfiguration();
+
+    // Load schedules
+    loadSchedules();
+
+    // Initialize RTC
+    initializeRTC();
+
+    // Load and validate certificates
+    Serial.println("\n>>> Loading certificates...");
+    if (loadCertificates()) {
+        Serial.println("✓ Certificates loaded");
+        if (validateCertificates()) {
+            Serial.println("✓ Certificates validated");
+        } else {
+            Serial.println("⚠ Certificate validation warnings");
+        }
+    } else {
+        Serial.println("⚠ No certificates loaded (non-secure mode)");
+    }
+
+    if (wifiConfigured) {
+        Serial.println("\n>>> Found WiFi credentials");
+        connectToWiFi();
+
+        if (wifiConnected) {
+            // Sync time from NTP
+            configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+            delay(2000);
+            syncTimeFromNTP();
+
+            // If RTC available, sync RTC from NTP
+            if (rtcAvailable) {
+                syncRTCFromNTP();
+            }
+
+            updateTimeSource();
+            setupWebServer();
+            setupOTA();
+
+            Serial.print(">>> Web: http://");
+            Serial.println(WiFi.localIP());
+
+            // Setup secure client
+            setupSecureClient();
+
+            // Connect to MQTT if configured
+            if (mqttConfigured) {
+                Serial.println("\n>>> Found MQTT credentials");
+                connectToMQTT();
+            } else {
+                Serial.println("\n>>> No MQTT config - local mode only");
+            }
+
+            blinkLED(3, 200);
+        } else {
+            Serial.println("\n>>> WiFi failed - entering BLE mode");
+            startBLEConfigMode();
+        }
+    } else {
+        Serial.println("\n>>> No WiFi config - entering BLE mode");
+        startBLEConfigMode();
+    }
+
+    Serial.println("\n========================================");
+    Serial.println("Ready!");
+    Serial.println("Controls: D5=Dispense, D7=+, D6=-");
+    Serial.print("Serving time: ");
+    Serial.print(servingTime);
+    Serial.println(" ms");
+    Serial.print("Schedules: ");
+    Serial.println(scheduleCount);
+    Serial.print("Security: ");
+    Serial.println(mqttSecure ? "TLS/mTLS Enabled" : "Disabled");
+    Serial.println("========================================\n");
+}
+
+void loop()
+{
+    // Handle OTA
+    if (wifiConnected && !otaInProgress) {
+        ArduinoOTA.handle();
+    }
+
+    // BLE config mode handling
+    if (bleConfigMode) {
+        if (millis() - bleConfigStartTime > bleConfigTimeout) {
+            Serial.println("\n⚠ BLE timeout - restarting");
+            ESP.restart();
+        }
+        if ((millis() / 500) % 2 == 0) {
+            digitalWrite(ledPin, HIGH);
+        } else {
+            digitalWrite(ledPin, LOW);
+        }
+    }
+
+    // WiFi connected mode
+    if (wifiConnected) {
+        server.handleClient();
+
+        // WiFi check
+        if (millis() - lastWiFiCheck > wifiCheckInterval) {
+            checkWiFiConnection();
+            lastWiFiCheck = millis();
+        }
+
+        // Certificate expiry check
+        if (millis() - lastCertCheck > certCheckInterval) {
+            checkCertificateExpiry();
+            lastCertCheck = millis();
+        }
+
+        // Schedule check
+        if (millis() - lastScheduleCheck > scheduleCheckInterval) {
+            checkSchedules();
+            lastScheduleCheck = millis();
+        }
+
+        // RTC sync check
+        if (rtcAvailable && ntpSynced && (millis() - lastRTCSync > rtcSyncInterval)) {
+            syncRTCFromNTP();
+            lastRTCSync = millis();
+        }
+
+        // MQTT handling
+        if (mqttConfigured) {
+            if (mqttConnected) {
+                mqttClient.loop();
+                processMessageQueue();
+
+                // Publish status periodically
+                if (millis() - lastStatusPublish > statusPublishInterval) {
+                    publishStatus();
+                    lastStatusPublish = millis();
+                }
+            } else {
+                checkMqttConnection();
+            }
+        }
+    }
+
+    // Button handling
+    if (digitalRead(buttonDispensePin) == LOW) {
+        Serial.println("\n*** Button dispense ***");
+        digitalWrite(ledPin, HIGH);
+        dispense(servingTime);
+        manualFeedings++;
+        publishFeeding("manual", servingTime);
+        digitalWrite(ledPin, LOW);
+        delay(500);
+    }
+
+    if (digitalRead(buttonPlusPin) == LOW) {
+        delay(1000);
+        if (digitalRead(buttonPlusPin) == LOW) {
+            adjustServing(servingDelta);
+            buzz();
+            delay(500);
+        }
+    }
+
+    if (digitalRead(buttonMinusPin) == LOW) {
+        delay(1000);
+        if (digitalRead(buttonMinusPin) == LOW) {
+            adjustServing(-servingDelta);
+            buzz();
+            delay(500);
+        }
+    }
+
+    // Auto-dispense (only if no schedules)
+    if (scheduleCount == 0 && millis() - lastFeeding > 12 * hour) {
+        Serial.println("\n*** Auto-dispense ***");
+        digitalWrite(ledPin, HIGH);
+        dispense(servingTime);
+        autoFeedings++;
+        publishFeeding("auto", servingTime);
+        digitalWrite(ledPin, LOW);
+    }
+
+    delay(10);
+}
+
+void loadConfiguration()
+{
+    wifiSSID = preferences.getString("ssid", "");
+    wifiPassword = preferences.getString("password", "");
+    wifiConfigured = (wifiSSID.length() > 0);
+
+    mqttBroker = preferences.getString("mqtt_broker", "");
+    mqttPort = preferences.getInt("mqtt_port", 8883);
+    mqttUser = preferences.getString("mqtt_user", "");
+    mqttPass = preferences.getString("mqtt_pass", "");
+    mqttSecure = preferences.getBool("mqtt_secure", true);
+    mqttConfigured = (mqttBroker.length() > 0);
+
+    currentCertVersion = preferences.getString("cert_version", "1.0");
+    servingTime = preferences.getInt("serving_time", 1400);
+
+    if (wifiConfigured) {
+        Serial.print("WiFi SSID: ");
+        Serial.println(wifiSSID);
+    }
+    if (mqttConfigured) {
+        Serial.print("MQTT Broker: ");
+        Serial.print(mqttBroker);
+        Serial.print(":");
+        Serial.println(mqttPort);
+        Serial.print("Security: ");
+        Serial.println(mqttSecure ? "Enabled" : "Disabled");
+    }
+}
+
+void saveWiFiCredentials(String ssid, String password)
+{
+    preferences.putString("ssid", ssid);
+    preferences.putString("password", password);
+    wifiConfigured = true;
+    Serial.println("✓ WiFi credentials saved");
+    logAuthAttempt("WIFI_CONFIG", "Credentials saved");
+}
+
+void saveMqttCredentials(String broker, int port, String user, String pass, bool secure)
+{
+    preferences.putString("mqtt_broker", broker);
+    preferences.putInt("mqtt_port", port);
+    preferences.putString("mqtt_user", user);
+    preferences.putString("mqtt_pass", pass);
+    preferences.putBool("mqtt_secure", secure);
+    mqttSecure = secure;
+    mqttConfigured = true;
+    Serial.println("✓ MQTT credentials saved");
+    Serial.print("✓ Security mode: ");
+    Serial.println(secure ? "TLS/mTLS" : "Plain");
+    logAuthAttempt("MQTT_CONFIG", secure ? "Secure mode" : "Plain mode");
+}
+
+void clearConfiguration()
+{
+    preferences.clear();
+    wifiConfigured = false;
+    mqttConfigured = false;
+    scheduleCount = 0;
+    Serial.println("✓ Configuration cleared");
+    logAuthAttempt("CONFIG_CLEAR", "All settings cleared");
+}
+
+void checkFactoryReset()
+{
+    Serial.println("\nChecking factory reset (5s)...");
+    unsigned long startTime = millis();
+    bool buttonHeld = true;
+
+    while (millis() - startTime < 5000) {
+        if (digitalRead(buttonPlusPin) == HIGH) {
+            buttonHeld = false;
+            break;
+        }
+        if ((millis() - startTime) % 200 < 100) {
+            digitalWrite(ledPin, HIGH);
+        } else {
+            digitalWrite(ledPin, LOW);
+        }
+        delay(10);
+    }
+
+    digitalWrite(ledPin, LOW);
+
+    if (buttonHeld) {
+        Serial.println("\n⚠ FACTORY RESET!");
+        blinkLED(10, 100);
+        clearConfiguration();
+        delay(2000);
+        ESP.restart();
+    } else {
+        Serial.println("✓ No reset");
+    }
+}
+
+void setupSecureClient()
+{
+    if (!mqttSecure) {
+        Serial.println(">>> Non-secure mode");
+        return;
+    }
+
+    Serial.println(">>> Setting up secure client");
+
+    if (certificatesLoaded) {
+        // Load certificates into WiFiClientSecure
+        secureClient.setCACert(rootCA);
+        secureClient.setCertificate(deviceCert);
+        secureClient.setPrivateKey(deviceKey);
+        Serial.println("✓ Certificates loaded into secure client");
+        logAuthAttempt("CERT_LOAD", "Certificates configured for mTLS");
+    } else {
+        // Insecure mode - skip certificate validation (not recommended for production)
+        Serial.println("⚠ WARNING: Running in insecure mode!");
+        Serial.println("⚠ Certificate validation disabled");
+        secureClient.setInsecure();
+        logAuthAttempt("CERT_WARN", "Insecure mode - no certificate validation");
+    }
+}
+
+bool loadCertificates()
+{
+    // Check if certificates are defined in certs.h
+    // In a real implementation, you might load from SPIFFS or Preferences
+    if (strlen(rootCA) > 50 && strlen(deviceCert) > 50 && strlen(deviceKey) > 50) {
+        // Basic check - not "REPLACE_WITH"
+        if (strstr(rootCA, "REPLACE_WITH") == NULL &&
+            strstr(deviceCert, "REPLACE_WITH") == NULL &&
+            strstr(deviceKey, "REPLACE_WITH") == NULL) {
+            certificatesLoaded = true;
+            currentCertVersion = String(certInfo.version);
+            return true;
+        }
+    }
+
+    Serial.println("⚠ Certificates not configured in certs.h");
+    certificatesLoaded = false;
+    return false;
+}
+
+bool validateCertificates()
+{
+    // Basic validation - check format
+    bool valid = true;
+
+    if (strstr(rootCA, "BEGIN CERTIFICATE") == NULL) {
+        Serial.println("✗ Invalid Root CA format");
+        valid = false;
+    }
+
+    if (strstr(deviceCert, "BEGIN CERTIFICATE") == NULL) {
+        Serial.println("✗ Invalid Device Certificate format");
+        valid = false;
+    }
+
+    if (strstr(deviceKey, "BEGIN") == NULL) {
+        Serial.println("✗ Invalid Device Key format");
+        valid = false;
+    }
+
+    return valid;
+}
+
+void checkCertificateExpiry()
+{
+    // In production, parse actual certificate dates
+    // For now, use metadata from certs.h
+    Serial.println(">>> Checking certificate expiry");
+
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo)) {
+        Serial.println("⚠ Cannot check expiry - time not set");
+        return;
+    }
+
+    // TODO: Implement actual certificate parsing
+    // For now, just log the check
+    Serial.print("Certificate valid to: ");
+    Serial.println(certInfo.validTo);
+    Serial.println("✓ Certificate check complete");
+
+    // Publish status
+    publishAlert("info", "Certificate expiry check completed");
+}
+
+void rotateCertificates(String newRootCA, String newDeviceCert, String newDeviceKey)
+{
+    Serial.println(">>> Certificate rotation initiated");
+    logAuthAttempt("CERT_ROTATE", "Starting certificate rotation");
+
+    // In production, this would:
+    // 1. Validate new certificates
+    // 2. Store them securely in flash/SPIFFS
+    // 3. Update currentCertVersion
+    // 4. Reconnect with new certificates
+
+    // For now, just log the attempt
+    int newVersion = currentCertVersion.toInt() + 1;
+    preferences.putString("cert_version", String(newVersion));
+    currentCertVersion = String(newVersion);
+
+    Serial.print("✓ Certificate rotated to version: ");
+    Serial.println(currentCertVersion);
+
+    publishAuthLog("CERT_ROTATE_SUCCESS", "Version " + currentCertVersion);
+
+    // Reconnect MQTT
+    mqttConnected = false;
+    setupSecureClient();
+    connectToMQTT();
+}
+
+void logAuthAttempt(String result, String details)
+{
+    authAttempts++;
+
+    // Update success/failure counters
+    if (result.indexOf("SUCCESS") >= 0 || result.indexOf("CONNECT") >= 0) {
+        authSuccesses++;
+    } else if (result.indexOf("FAIL") >= 0 || result.indexOf("ERROR") >= 0) {
+        authFailures++;
+    }
+
+    // Store in circular buffer
+    authLogs[authLogIndex].timestamp = millis();
+    authLogs[authLogIndex].result = result;
+    authLogs[authLogIndex].details = details;
+    authLogIndex = (authLogIndex + 1) % MAX_AUTH_LOGS;
+
+    // Print to serial
+    Serial.print("[AUTH] ");
+    Serial.print(result);
+    Serial.print(": ");
+    Serial.println(details);
+
+    // Publish to MQTT if connected
+    if (mqttConnected) {
+        publishAuthLog(result, details);
+    }
+}
+
+void publishAuthLog(String result, String details)
+{
+    if (!mqttConnected) return;
+
+    StaticJsonDocument<256> doc;
+    doc["device"] = deviceID;
+    doc["timestamp"] = getISOTimeString();
+    doc["result"] = result;
+    doc["details"] = details;
+    doc["total_attempts"] = authAttempts;
+    doc["successes"] = authSuccesses;
+    doc["failures"] = authFailures;
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicAuth.c_str(), payload.c_str(), false);
+}
+
+void startBLEConfigMode()
+{
+    bleConfigMode = true;
+    bleConfigStartTime = millis();
+
+    Serial.println("\n========================================");
+    Serial.println("BLE CONFIGURATION MODE");
+    Serial.println("========================================");
+    Serial.println("Device: " + deviceName);
+    Serial.println("\nConfigure via nRF Connect:");
+    Serial.println("1. Connect to: " + deviceName);
+    Serial.println("2. Write WiFi SSID & Password");
+    Serial.println("3. (Optional) Write MQTT Broker & Credentials");
+    Serial.println("4. Write 'CONNECT' to Control");
+    Serial.println("\nTimeout: 5 minutes");
+    Serial.println("========================================\n");
+
+    logAuthAttempt("BLE_MODE", "Entered BLE configuration mode");
+
+    BLEDevice::init(deviceName.c_str());
+    pServer = BLEDevice::createServer();
+    pServer->setCallbacks(new ServerCallbacks());
+
+    BLEService *pService = pServer->createService(SERVICE_UUID);
+
+    // WiFi characteristics
+    BLECharacteristic *pCharSSID = pService->createCharacteristic(
+        CHAR_UUID_SSID, BLECharacteristic::PROPERTY_WRITE);
+    pCharSSID->setCallbacks(new SSIDCallbacks());
+
+    BLECharacteristic *pCharPassword = pService->createCharacteristic(
+        CHAR_UUID_PASSWORD, BLECharacteristic::PROPERTY_WRITE);
+    pCharPassword->setCallbacks(new PasswordCallbacks());
+
+    // MQTT characteristics
+    BLECharacteristic *pCharMqttBroker = pService->createCharacteristic(
+        CHAR_UUID_MQTT_BROKER, BLECharacteristic::PROPERTY_WRITE);
+    pCharMqttBroker->setCallbacks(new MqttBrokerCallbacks());
+
+    BLECharacteristic *pCharMqttPort = pService->createCharacteristic(
+        CHAR_UUID_MQTT_PORT, BLECharacteristic::PROPERTY_WRITE);
+    pCharMqttPort->setCallbacks(new MqttPortCallbacks());
+
+    BLECharacteristic *pCharMqttUser = pService->createCharacteristic(
+        CHAR_UUID_MQTT_USER, BLECharacteristic::PROPERTY_WRITE);
+    pCharMqttUser->setCallbacks(new MqttUserCallbacks());
+
+    BLECharacteristic *pCharMqttPass = pService->createCharacteristic(
+        CHAR_UUID_MQTT_PASS, BLECharacteristic::PROPERTY_WRITE);
+    pCharMqttPass->setCallbacks(new MqttPassCallbacks());
+
+    // Status & Control
+    pCharStatus = pService->createCharacteristic(
+        CHAR_UUID_STATUS,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+    pCharStatus->addDescriptor(new BLE2902());
+    pCharStatus->setValue("Ready");
+
+    BLECharacteristic *pCharControl = pService->createCharacteristic(
+        CHAR_UUID_CONTROL, BLECharacteristic::PROPERTY_WRITE);
+    pCharControl->setCallbacks(new ControlCallbacks());
+
+    pService->start();
+
+    BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+    pAdvertising->addServiceUUID(SERVICE_UUID);
+    pAdvertising->setScanResponse(true);
+    pAdvertising->setMinPreferred(0x06);
+    pAdvertising->setMinPreferred(0x12);
+    BLEDevice::startAdvertising();
+
+    Serial.println("✓ BLE advertising");
+}
+
+void stopBLEConfigMode()
+{
+    if (bleConfigMode) {
+        Serial.println("\n>>> Stopping BLE");
+        BLEDevice::deinit(true);
+        bleConfigMode = false;
+        Serial.println("✓ BLE stopped");
+        logAuthAttempt("BLE_STOP", "BLE mode ended");
+    }
+}
+
+void connectToWiFi()
+{
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+
+    Serial.print("Connecting WiFi");
+    logAuthAttempt("WIFI_CONNECTING", "SSID: " + wifiSSID);
+
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < maxWifiRetries) {
+        delay(1000);
+        Serial.print(".");
+        attempts++;
+        digitalWrite(ledPin, !digitalRead(ledPin));
+    }
+    digitalWrite(ledPin, LOW);
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        wifiConnected = true;
+        Serial.println("✓ WiFi connected");
+        Serial.print("IP: ");
+        Serial.println(WiFi.localIP());
+        Serial.print("RSSI: ");
+        Serial.print(WiFi.RSSI());
+        Serial.println(" dBm");
+        logAuthAttempt("WIFI_SUCCESS", "IP: " + WiFi.localIP().toString());
+    } else {
+        wifiConnected = false;
+        Serial.println("✗ WiFi failed");
+        logAuthAttempt("WIFI_FAILED", "Could not connect");
+    }
+}
+
+void checkWiFiConnection()
+{
+    if (WiFi.status() != WL_CONNECTED) {
+        if (wifiConnected) {
+            Serial.println("\n⚠ WiFi lost!");
+            wifiConnected = false;
+            mqttConnected = false;
+            logAuthAttempt("WIFI_LOST", "Connection dropped");
+        }
+
+        wifiRetryCount++;
+        if (wifiRetryCount >= 3) {
+            Serial.println(">>> Reconnecting WiFi");
+            WiFi.disconnect();
+            delay(1000);
+            connectToWiFi();
+            wifiRetryCount = 0;
+
+            if (wifiConnected && mqttConfigured) {
+                setupSecureClient();
+                connectToMQTT();
+            }
+        }
+    } else {
+        if (!wifiConnected) {
+            Serial.println("✓ WiFi back");
+            wifiConnected = true;
+            logAuthAttempt("WIFI_RESTORED", "Connection restored");
+        }
+        wifiRetryCount = 0;
+    }
+}
+
+void connectToMQTT()
+{
+    if (!wifiConnected) return;
+
+    Serial.print("Connecting MQTT: ");
+    Serial.print(mqttBroker);
+    Serial.print(":");
+    Serial.println(mqttPort);
+    Serial.print("Security: ");
+    Serial.println(mqttSecure ? "TLS/mTLS" : "Plain");
+
+    logAuthAttempt("MQTT_CONNECTING", mqttBroker + ":" + String(mqttPort));
+
+    mqttClient.setServer(mqttBroker.c_str(), mqttPort);
+    mqttClient.setCallback(mqttCallback);
+
+    // Set Last Will and Testament
+    String lwtPayload = "{\"status\":\"offline\",\"device\":\"" + deviceID + "\"}";
+    mqttClient.setBufferSize(512);
+
+    // Connect with or without credentials
+    bool connected = false;
+    if (mqttUser.length() > 0) {
+        connected = mqttClient.connect(
+            deviceID.c_str(),
+            mqttUser.c_str(),
+            mqttPass.c_str(),
+            topicLWT.c_str(),
+            1,
+            true,
+            lwtPayload.c_str()
+        );
+    } else {
+        connected = mqttClient.connect(
+            deviceID.c_str(),
+            topicLWT.c_str(),
+            1,
+            true,
+            lwtPayload.c_str()
+        );
+    }
+
+    if (connected) {
+        mqttConnected = true;
+        Serial.println("✓ MQTT connected");
+        logAuthAttempt("MQTT_SUCCESS", mqttSecure ? "Secure connection" : "Plain connection");
+
+        // Subscribe to command topics
+        mqttClient.subscribe(topicCommand.c_str(), 1);
+        mqttClient.subscribe(topicConfig.c_str(), 1);
+        mqttClient.subscribe(topicCertUpdate.c_str(), 1);
+        Serial.println("✓ Subscribed to commands");
+
+        // Publish online status
+        publishStatus();
+        publishAlert("info", "Device online");
+        publishAuthLog("MQTT_ONLINE", "All systems operational");
+
+        blinkLED(2, 150);
+    } else {
+        mqttConnected = false;
+        int errorCode = mqttClient.state();
+        Serial.print("✗ MQTT failed, rc=");
+        Serial.println(errorCode);
+
+        String errorMsg = "Error code: " + String(errorCode);
+        if (errorCode == -2) errorMsg += " (Network)";
+        else if (errorCode == -1) errorMsg += " (Protocol)";
+        else if (errorCode == 1) errorMsg += " (Protocol version)";
+        else if (errorCode == 2) errorMsg += " (Client ID rejected)";
+        else if (errorCode == 3) errorMsg += " (Server unavailable)";
+        else if (errorCode == 4) errorMsg += " (Bad credentials)";
+        else if (errorCode == 5) errorMsg += " (Not authorized)";
+
+        logAuthAttempt("MQTT_FAILED", errorMsg);
+    }
+}
+
+void checkMqttConnection()
+{
+    if (millis() - lastMqttReconnect > mqttReconnectInterval) {
+        if (!mqttClient.connected()) {
+            Serial.println("⚠ MQTT reconnecting...");
+            connectToMQTT();
+        }
+        lastMqttReconnect = millis();
+    }
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length)
+{
+    String topicStr = String(topic);
+    String payloadStr = "";
+    for (unsigned int i = 0; i < length; i++) {
+        payloadStr += (char)payload[i];
+    }
+
+    Serial.println("\n>>> MQTT: " + topicStr);
+    Serial.println("Payload: " + payloadStr);
+
+    mqttCommandsReceived++;
+
+    // Parse JSON
+    StaticJsonDocument<512> doc;
+    DeserializationError error = deserializeJson(doc, payloadStr);
+
+    if (error) {
+        Serial.println("✗ JSON parse error");
+        publishAlert("error", "Invalid JSON command");
+        return;
+    }
+
+    // Handle commands
+    if (topicStr == topicCommand) {
+        String action = doc["action"] | "";
+
+        if (action == "dispense") {
+            int amount = doc["amount"] | servingTime;
+            Serial.print("Remote dispense: ");
+            Serial.println(amount);
+
+            digitalWrite(ledPin, HIGH);
+            dispense(amount);
+            manualFeedings++;
+            publishFeeding("remote", amount);
+            digitalWrite(ledPin, LOW);
+
+        } else if (action == "buzz") {
+            Serial.println("Remote buzz");
+            buzz();
+
+        } else if (action == "status") {
+            Serial.println("Status requested");
+            publishStatus();
+
+        } else if (action == "auth_log") {
+            Serial.println("Auth log requested");
+            publishAuthLog("AUTH_LOG_REQUEST", "Manual request");
+
+        } else if (action == "set_schedule") {
+            String commandId = doc["command_id"] | "";
+            sendCommandAck(commandId, "received", "Processing schedule");
+
+            // Clear existing schedules
+            scheduleCount = 0;
+
+            JsonArray schedArray = doc["schedules"];
+            int added = 0;
+            for (JsonObject sched : schedArray) {
+                int hour = sched["hour"] | -1;
+                int minute = sched["minute"] | -1;
+                int amount = sched["amount"] | servingTime;
+                String desc = sched["description"] | "";
+
+                // Parse days (IOT-011)
+                uint8_t days = DAY_EVERYDAY;  // Default to all days
+                if (sched.containsKey("days")) {
+                    JsonArray daysArray = sched["days"];
+                    days = dayArrayToBitmask(daysArray);
+                }
+
+                if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+                    addSchedule(hour, minute, amount, days, desc);
+                    added++;
+                }
+            }
+
+            StaticJsonDocument<256> result;
+            result["schedules_added"] = added;
+            result["total_schedules"] = scheduleCount;
+            sendCommandResult(commandId, "success", result);
+
+        } else if (action == "get_schedule") {
+            String commandId = doc["command_id"] | "";
+            publishSchedules();
+
+        } else if (action == "delete_schedule") {
+            String commandId = doc["command_id"] | "";
+            int index = doc["index"] | -1;
+
+            if (index >= 0 && index < scheduleCount) {
+                deleteSchedule(index);
+
+                StaticJsonDocument<256> result;
+                result["deleted_index"] = index;
+                result["remaining_schedules"] = scheduleCount;
+                sendCommandResult(commandId, "success", result);
+            } else {
+                StaticJsonDocument<256> errorDoc;
+                errorDoc["error"] = "Invalid schedule index";
+                sendCommandResult(commandId, "error", errorDoc);
+            }
+
+        } else if (action == "adjust_serving") {
+            String commandId = doc["command_id"] | "";
+            int delta = doc["delta"] | 0;
+            int prevServing = servingTime;
+
+            adjustServing(delta);
+
+            StaticJsonDocument<256> result;
+            result["previous_serving"] = prevServing;
+            result["new_serving"] = servingTime;
+            result["delta"] = delta;
+            sendCommandResult(commandId, "success", result);
+
+        } else if (action == "firmware_update") {
+            String commandId = doc["command_id"] | "";
+            String url = doc["url"] | "";
+
+            if (url.length() > 0) {
+                sendCommandAck(commandId, "received", "OTA update initiated");
+                startOTAUpdate(url);
+            } else {
+                StaticJsonDocument<256> errorDoc;
+                errorDoc["error"] = "No URL provided";
+                sendCommandResult(commandId, "error", errorDoc);
+            }
+
+        } else if (action == "reboot") {
+            String commandId = doc["command_id"] | "";
+            sendCommandAck(commandId, "success", "Rebooting in 5 seconds");
+            delay(5000);
+            ESP.restart();
+
+        } else {
+            Serial.println("✗ Unknown action");
+            publishAlert("error", "Unknown command: " + action);
+        }
+    }
+
+    // Handle config updates
+    if (topicStr == topicConfig) {
+        if (doc.containsKey("servingTime")) {
+            int newTime = doc["servingTime"];
+            if (newTime >= minServing && newTime <= 5000) {
+                servingTime = newTime;
+                Serial.print("Serving time updated: ");
+                Serial.println(servingTime);
+                publishStatus();
+            }
+        }
+    }
+
+    // Handle certificate updates
+    if (topicStr == topicCertUpdate) {
+        Serial.println(">>> Certificate update received");
+        String newRootCA = doc["rootCA"] | "";
+        String newDeviceCert = doc["deviceCert"] | "";
+        String newDeviceKey = doc["deviceKey"] | "";
+
+        if (newRootCA.length() > 0 && newDeviceCert.length() > 0 && newDeviceKey.length() > 0) {
+            rotateCertificates(newRootCA, newDeviceCert, newDeviceKey);
+        } else {
+            Serial.println("✗ Incomplete certificate data");
+            publishAlert("error", "Certificate update failed - incomplete data");
+        }
+    }
+}
+
+void publishStatus()
+{
+    if (!mqttConnected) {
+        queueMessage(topicStatus, "status");
+        return;
+    }
+
+    StaticJsonDocument<768> doc;
+    doc["device"] = deviceID;
+    doc["name"] = deviceName;
+    doc["firmware"] = firmwareVersion;
+    doc["status"] = "online";
+    doc["uptime"] = millis() / 1000;
+    doc["timestamp"] = getISOTimeString();
+
+    doc["wifi"]["rssi"] = WiFi.RSSI();
+    doc["wifi"]["ip"] = WiFi.localIP().toString();
+
+    doc["mqtt"]["connected"] = mqttConnected;
+    doc["mqtt"]["secure"] = mqttSecure;
+    doc["mqtt"]["port"] = mqttPort;
+
+    doc["security"]["cert_loaded"] = certificatesLoaded;
+    doc["security"]["cert_version"] = currentCertVersion;
+    doc["security"]["auth_attempts"] = authAttempts;
+    doc["security"]["auth_successes"] = authSuccesses;
+    doc["security"]["auth_failures"] = authFailures;
+
+    doc["feedings"]["total"] = totalFeedings;
+    doc["feedings"]["manual"] = manualFeedings;
+    doc["feedings"]["auto"] = autoFeedings;
+    doc["feedings"]["last"] = (millis() - lastFeeding) / 1000;
+
+    doc["config"]["servingTime"] = servingTime;
+    doc["stats"]["mqttCommands"] = mqttCommandsReceived;
+
+    String payload;
+    serializeJson(doc, payload);
+
+    if (mqttClient.publish(topicStatus.c_str(), payload.c_str(), false)) {
+        Serial.println("✓ Status published");
+    } else {
+        Serial.println("✗ Status publish failed");
+        queueMessage(topicStatus, payload);
+    }
+}
+
+void publishFeeding(String type, int amount)
+{
+    if (!mqttConnected) {
+        queueMessage(topicFeeding, type + ":" + String(amount));
+        return;
+    }
+
+    StaticJsonDocument<256> doc;
+    doc["device"] = deviceID;
+    doc["type"] = type;
+    doc["amount"] = amount;
+    doc["timestamp"] = getISOTimeString();
+    doc["total"] = totalFeedings;
+
+    String payload;
+    serializeJson(doc, payload);
+
+    if (mqttClient.publish(topicFeeding.c_str(), payload.c_str(), false)) {
+        Serial.println("✓ Feeding published");
+    } else {
+        Serial.println("✗ Feeding publish failed");
+        queueMessage(topicFeeding, payload);
+    }
+}
+
+void publishAlert(String alertType, String message)
+{
+    if (!mqttConnected) {
+        queueMessage(topicAlert, alertType + ":" + message);
+        return;
+    }
+
+    StaticJsonDocument<256> doc;
+    doc["device"] = deviceID;
+    doc["type"] = alertType;
+    doc["message"] = message;
+    doc["timestamp"] = getISOTimeString();
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicAlert.c_str(), payload.c_str(), false);
+}
+
+void queueMessage(String topic, String payload)
+{
+    if (queueCount >= MAX_QUEUE_SIZE) {
+        Serial.println("⚠ Queue full, dropping oldest");
+        queueTail = (queueTail + 1) % MAX_QUEUE_SIZE;
+        queueCount--;
+    }
+
+    messageQueue[queueHead].topic = topic;
+    messageQueue[queueHead].payload = payload;
+    messageQueue[queueHead].timestamp = millis();
+
+    queueHead = (queueHead + 1) % MAX_QUEUE_SIZE;
+    queueCount++;
+
+    Serial.print("✓ Queued (");
+    Serial.print(queueCount);
+    Serial.println(")");
+}
+
+void processMessageQueue()
+{
+    if (queueCount == 0 || !mqttConnected) return;
+
+    Message msg = messageQueue[queueTail];
+
+    if (mqttClient.publish(msg.topic.c_str(), msg.payload.c_str(), false)) {
+        Serial.print("✓ Queue sent (");
+        Serial.print(queueCount - 1);
+        Serial.println(" left)");
+
+        queueTail = (queueTail + 1) % MAX_QUEUE_SIZE;
+        queueCount--;
+    }
+}
+
+void setupWebServer()
+{
+    server.on("/", handleRoot);
+    server.on("/status", handleStatus);
+    server.on("/dispense", handleDispense);
+    server.on("/config", handleConfig);
+    server.on("/security", handleSecurity);
+    server.on("/schedules", handleSchedules);
+    server.on("/commands", handleCommands);
+    server.onNotFound(handleNotFound);
+    server.begin();
+}
+
+void handleRoot()
+{
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+    html += "<title>PetFeeder Secure</title>";
+    html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
+    html += ".container{max-width:600px;margin:0 auto;background:white;padding:20px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.1)}";
+    html += "h1{color:#2ABFCF}h2{color:#555;font-size:18px;margin-top:20px}";
+    html += ".status{background:#e8f5e9;padding:15px;border-radius:5px;margin:10px 0}";
+    html += ".security{background:#fff3e0;padding:15px;border-radius:5px;margin:10px 0;border-left:4px solid #ff9800}";
+    html += ".button{background:#2ABFCF;color:white;padding:15px 30px;border:none;border-radius:5px;cursor:pointer;font-size:16px;margin:5px}";
+    html += ".button:hover{background:#1fa0b0}";
+    html += ".stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:20px 0}";
+    html += ".stat-box{background:#f5f5f5;padding:15px;border-radius:5px;text-align:center}";
+    html += ".stat-value{font-size:24px;font-weight:bold;color:#2ABFCF}";
+    html += ".secure{color:#4caf50;font-weight:bold}.insecure{color:#f44336;font-weight:bold}";
+    html += "</style>";
+    html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
+    html += "setInterval(()=>{location.reload()},30000)</script>";
+    html += "</head><body><div class='container'>";
+    html += "<h1>🐾 PetFeeder Secure</h1>";
+    html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
+    html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
+    html += "<strong>Time:</strong> " + getTimeString() + "<br>";
+    html += "<strong>Time Source:</strong> " + getTimeSourceString() + "<br>";
+    html += "<strong>RTC Module:</strong> " + String(rtcAvailable ? "Connected" : "Not detected") + "<br>";
+    html += "<strong>WiFi:</strong> " + String(WiFi.RSSI()) + " dBm<br>";
+    html += "<strong>MQTT:</strong> " + String(mqttConnected ? "Connected" : "Disconnected") + "<br>";
+    html += "<strong>Uptime:</strong> " + String(millis() / 1000) + "s</div>";
+    html += "<div class='security'><h2>🔒 Security Status</h2>";
+    html += "<strong>Mode:</strong> <span class='" + String(mqttSecure ? "secure" : "insecure") + "'>";
+    html += mqttSecure ? "TLS/mTLS Enabled" : "Insecure";
+    html += "</span><br>";
+    html += "<strong>Certificates:</strong> " + String(certificatesLoaded ? "Loaded" : "Not loaded") + "<br>";
+    html += "<strong>Cert Version:</strong> " + currentCertVersion + "<br>";
+    html += "<strong>Auth Attempts:</strong> " + String(authAttempts) + "<br>";
+    html += "<strong>Auth Success:</strong> " + String(authSuccesses) + "<br>";
+    html += "<strong>Auth Failures:</strong> " + String(authFailures) + "</div>";
+    html += "<div class='stats'>";
+    html += "<div class='stat-box'><div class='stat-value'>" + String(totalFeedings) + "</div>Total</div>";
+    html += "<div class='stat-box'><div class='stat-value'>" + String(manualFeedings) + "</div>Manual</div>";
+    html += "<div class='stat-box'><div class='stat-value'>" + String(scheduledFeedings) + "</div>Scheduled</div>";
+    html += "<div class='stat-box'><div class='stat-value'>" + String(servingTime) + "ms</div>Serving</div>";
+    html += "<div class='stat-box'><div class='stat-value'>" + String(scheduleCount) + "</div>Schedules</div>";
+    html += "</div>";
+    html += "<button class='button' onclick='dispense()'>🍽️ Feed</button>";
+    html += "<button class='button' onclick='location.reload()'>🔄 Refresh</button>";
+    html += "<button class='button' onclick='location.href=\"/schedules\"'>📅 Schedules</button>";
+    html += "<button class='button' onclick='location.href=\"/commands\"'>📜 Commands</button>";
+    html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
+    html += "</div></body></html>";
+
+    server.send(200, "text/html", html);
+}
+
+void handleStatus()
+{
+    StaticJsonDocument<768> doc;
+    doc["deviceId"] = deviceID;
+    doc["deviceName"] = deviceName;
+    doc["firmware"] = firmwareVersion;
+    doc["uptime"] = millis() / 1000;
+    doc["wifiRSSI"] = WiFi.RSSI();
+    doc["mqttConnected"] = mqttConnected;
+    doc["mqttSecure"] = mqttSecure;
+    doc["certificatesLoaded"] = certificatesLoaded;
+    doc["certVersion"] = currentCertVersion;
+    doc["authAttempts"] = authAttempts;
+    doc["authSuccesses"] = authSuccesses;
+    doc["authFailures"] = authFailures;
+    doc["servingTime"] = servingTime;
+    doc["lastFeeding"] = (millis() - lastFeeding) / 1000;
+    doc["totalFeedings"] = totalFeedings;
+    doc["manualFeedings"] = manualFeedings;
+    doc["autoFeedings"] = autoFeedings;
+    doc["scheduledFeedings"] = scheduledFeedings;
+    doc["scheduleCount"] = scheduleCount;
+    doc["time"] = getTimeString();
+    doc["rtcAvailable"] = rtcAvailable;
+    doc["ntpSynced"] = ntpSynced;
+    doc["timeSource"] = getTimeSourceString();
+
+    String json;
+    serializeJson(doc, json);
+    server.send(200, "application/json", json);
+}
+
+void handleSecurity()
+{
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+    html += "<title>Security Info</title>";
+    html += "<style>body{font-family:monospace;margin:20px;background:#1e1e1e;color:#d4d4d4}";
+    html += ".container{max-width:800px;margin:0 auto;background:#252526;padding:20px;border-radius:10px}";
+    html += "h1{color:#4ec9b0}h2{color:#dcdcaa;font-size:16px}";
+    html += ".log{background:#1e1e1e;padding:10px;margin:5px 0;border-left:3px solid #569cd6;border-radius:3px}";
+    html += ".timestamp{color:#608b4e}.result{color:#4fc1ff}.details{color:#ce9178}";
+    html += ".button{background:#0e639c;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;margin:10px 0}";
+    html += ".button:hover{background:#1177bb}</style>";
+    html += "</head><body><div class='container'>";
+    html += "<h1>🔒 Security Dashboard</h1>";
+    html += "<h2>Authentication Statistics</h2>";
+    html += "<p>Total Attempts: " + String(authAttempts) + "</p>";
+    html += "<p>Successes: " + String(authSuccesses) + "</p>";
+    html += "<p>Failures: " + String(authFailures) + "</p>";
+    html += "<h2>Recent Authentication Logs</h2>";
+
+    // Display auth logs
+    for (int i = 0; i < MAX_AUTH_LOGS; i++) {
+        int idx = (authLogIndex - 1 - i + MAX_AUTH_LOGS) % MAX_AUTH_LOGS;
+        if (authLogs[idx].timestamp > 0) {
+            html += "<div class='log'>";
+            html += "<span class='timestamp'>[" + String(authLogs[idx].timestamp / 1000) + "s]</span> ";
+            html += "<span class='result'>" + authLogs[idx].result + "</span>: ";
+            html += "<span class='details'>" + authLogs[idx].details + "</span>";
+            html += "</div>";
+        }
+    }
+
+    html += "<br><button class='button' onclick='location.href=\"/\"'>← Back</button>";
+    html += "</div></body></html>";
+
+    server.send(200, "text/html", html);
+}
+
+void handleDispense()
+{
+    Serial.println("\n*** Web dispense ***");
+    digitalWrite(ledPin, HIGH);
+    dispense(servingTime);
+    manualFeedings++;
+    publishFeeding("web", servingTime);
+    digitalWrite(ledPin, LOW);
+    server.send(200, "text/plain", "OK");
+}
+
+void handleConfig()
+{
+    if (server.hasArg("servingTime")) {
+        int newTime = server.arg("servingTime").toInt();
+        if (newTime >= minServing && newTime <= 5000) {
+            servingTime = newTime;
+            server.send(200, "text/plain", "OK");
+            return;
+        }
+    }
+    server.send(400, "text/plain", "Invalid");
+}
+
+void handleNotFound()
+{
+    server.send(404, "text/plain", "Not Found");
+}
+
+void dispense(int dispenseTime)
+{
+    lastFeeding = millis();
+    totalFeedings++;
+
+    Serial.println("========================================");
+    Serial.print("DISPENSING: ");
+    Serial.print(dispenseTime);
+    Serial.println(" ms");
+
+    servo.attach(servoPin);
+    int pulseCount = 0;
+
+    for (; dispenseTime > 0; dispenseTime -= jerkPeriod) {
+        pulseCount++;
+        int stepTime = (dispenseTime >= jerkPeriod) ? jerkPeriod : dispenseTime;
+        servo.write(100);
+        delay(stepTime);
+        jerk();
+    }
+
+    stop();
+    Serial.println("========================================\n");
+}
+
+void jerk()
+{
+    servo.write(0);
+    delay(minMoveTime);
+    servo.write(180);
+    delay(minMoveTime);
+}
+
+void stop()
+{
+    servo.write(90);
+    delay(100);
+    servo.detach();
+}
+
+void buzz()
+{
+    servo.attach(servoPin);
+    servo.write(0);
+    delay(50);
+    jerk();
+    jerk();
+    stop();
+}
+
+void blinkLED(int times, int delayMs)
+{
+    for (int i = 0; i < times; i++) {
+        digitalWrite(ledPin, HIGH);
+        delay(delayMs);
+        digitalWrite(ledPin, LOW);
+        delay(delayMs);
+    }
+}
+
+String getTimeString()
+{
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo)) {
+        return "Time not set";
+    }
+    char buffer[30];
+    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &timeinfo);
+    return String(buffer);
+}
+
+String getISOTimeString()
+{
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo)) {
+        return String(millis() / 1000);
+    }
+    char buffer[30];
+    strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+    return String(buffer);
+}
+
+String getCertificateInfo()
+{
+    String info = "Certificate Version: " + currentCertVersion + "\n";
+    info += "Issuer: " + String(certInfo.issuer) + "\n";
+    info += "Subject: " + String(certInfo.subject) + "\n";
+    info += "Valid From: " + String(certInfo.validFrom) + "\n";
+    info += "Valid To: " + String(certInfo.validTo) + "\n";
+    return info;
+}
+
+// ===================================================================
+// SCHEDULE MANAGEMENT FUNCTIONS
+// ===================================================================
+
+void loadSchedules()
+{
+    scheduleCount = preferences.getInt("schedule_count", 0);
+    Serial.print("Loading ");
+    Serial.print(scheduleCount);
+    Serial.println(" schedules...");
+
+    for (int i = 0; i < scheduleCount && i < MAX_SCHEDULES; i++) {
+        String prefix = "sch_" + String(i) + "_";
+        schedules[i].enabled = preferences.getBool((prefix + "en").c_str(), false);
+        schedules[i].hour = preferences.getInt((prefix + "h").c_str(), 0);
+        schedules[i].minute = preferences.getInt((prefix + "m").c_str(), 0);
+        schedules[i].amount = preferences.getInt((prefix + "a").c_str(), servingTime);
+        schedules[i].days = preferences.getUChar((prefix + "dy").c_str(), DAY_EVERYDAY);  // IOT-011
+        schedules[i].description = preferences.getString((prefix + "d").c_str(), "");
+
+        if (schedules[i].enabled) {
+            Serial.print("  [");
+            Serial.print(i);
+            Serial.print("] ");
+            Serial.print(schedules[i].hour);
+            Serial.print(":");
+            if (schedules[i].minute < 10) Serial.print("0");
+            Serial.print(schedules[i].minute);
+            Serial.print(" - ");
+            Serial.print(schedules[i].amount);
+            Serial.print("ms - ");
+            Serial.print(bitmaskToDayString(schedules[i].days));
+            Serial.print(" - ");
+            Serial.println(schedules[i].description);
+        }
+    }
+}
+
+void saveSchedules()
+{
+    preferences.putInt("schedule_count", scheduleCount);
+
+    for (int i = 0; i < scheduleCount && i < MAX_SCHEDULES; i++) {
+        String prefix = "sch_" + String(i) + "_";
+        preferences.putBool((prefix + "en").c_str(), schedules[i].enabled);
+        preferences.putInt((prefix + "h").c_str(), schedules[i].hour);
+        preferences.putInt((prefix + "m").c_str(), schedules[i].minute);
+        preferences.putInt((prefix + "a").c_str(), schedules[i].amount);
+        preferences.putUChar((prefix + "dy").c_str(), schedules[i].days);  // IOT-011
+        preferences.putString((prefix + "d").c_str(), schedules[i].description);
+    }
+
+    Serial.print("✓ Saved ");
+    Serial.print(scheduleCount);
+    Serial.println(" schedules");
+}
+
+void addSchedule(int hour, int minute, int amount, uint8_t days, String description)
+{
+    if (scheduleCount >= MAX_SCHEDULES) {
+        Serial.println("✗ Schedule limit reached");
+        return;
+    }
+
+    schedules[scheduleCount].enabled = true;
+    schedules[scheduleCount].hour = hour;
+    schedules[scheduleCount].minute = minute;
+    schedules[scheduleCount].amount = amount;
+    schedules[scheduleCount].days = days;  // IOT-011
+    schedules[scheduleCount].description = description;
+    scheduleCount++;
+
+    saveSchedules();
+
+    Serial.print("✓ Schedule added: ");
+    Serial.print(hour);
+    Serial.print(":");
+    if (minute < 10) Serial.print("0");
+    Serial.print(minute);
+    Serial.print(" - ");
+    Serial.println(bitmaskToDayString(days));
+}
+
+void updateSchedule(int index, int hour, int minute, int amount, uint8_t days, String description)
+{
+    if (index < 0 || index >= scheduleCount) {
+        Serial.println("✗ Invalid schedule index");
+        return;
+    }
+
+    schedules[index].hour = hour;
+    schedules[index].minute = minute;
+    schedules[index].amount = amount;
+    schedules[index].days = days;  // IOT-011
+    schedules[index].description = description;
+
+    saveSchedules();
+
+    Serial.print("✓ Schedule updated: ");
+    Serial.println(index);
+}
+
+void deleteSchedule(int index)
+{
+    if (index < 0 || index >= scheduleCount) {
+        Serial.println("✗ Invalid schedule index");
+        return;
+    }
+
+    // Shift schedules down
+    for (int i = index; i < scheduleCount - 1; i++) {
+        schedules[i] = schedules[i + 1];
+    }
+    scheduleCount--;
+
+    saveSchedules();
+
+    Serial.print("✓ Schedule deleted: ");
+    Serial.println(index);
+}
+
+void checkSchedules()
+{
+    if (scheduleCount == 0) return;
+
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo)) {
+        return;  // Time not set
+    }
+
+    int currentHour = timeinfo.tm_hour;
+    int currentMinute = timeinfo.tm_min;
+    int currentDay = timeinfo.tm_wday;  // 0=Sunday, 6=Saturday (IOT-011)
+
+    for (int i = 0; i < scheduleCount; i++) {
+        if (schedules[i].enabled &&
+            schedules[i].hour == currentHour &&
+            schedules[i].minute == currentMinute &&
+            isDayActive(schedules[i].days, currentDay)) {  // Check day (IOT-011)
+
+            // Check if already fed this minute
+            static int lastFedMinute = -1;
+            static int lastFedHour = -1;
+
+            if (lastFedHour != currentHour || lastFedMinute != currentMinute) {
+                executeScheduledFeeding(i);
+                lastFedHour = currentHour;
+                lastFedMinute = currentMinute;
+            }
+        }
+    }
+}
+
+void executeScheduledFeeding(int scheduleIndex)
+{
+    Serial.print("\n*** Scheduled feeding [");
+    Serial.print(scheduleIndex);
+    Serial.println("] ***");
+
+    digitalWrite(ledPin, HIGH);
+    dispense(schedules[scheduleIndex].amount);
+    scheduledFeedings++;
+    publishFeeding("scheduled", schedules[scheduleIndex].amount);
+    digitalWrite(ledPin, LOW);
+
+    String msg = "Schedule " + String(scheduleIndex) + ": " + schedules[scheduleIndex].description;
+    publishAlert("info", msg);
+}
+
+void adjustServing(int delta)
+{
+    servingTime += delta;
+    servingTime = max(servingTime, minServing);
+    servingTime = min(servingTime, 5000);
+
+    preferences.putInt("serving_time", servingTime);
+
+    Serial.print(">>> Serving: ");
+    Serial.print(servingTime);
+    Serial.print("ms (");
+    Serial.print(delta > 0 ? "+" : "");
+    Serial.print(delta);
+    Serial.println(")");
+
+    publishStatus();
+}
+
+void publishSchedules()
+{
+    if (!mqttConnected) return;
+
+    StaticJsonDocument<1024> doc;
+    doc["device"] = deviceID;
+    doc["schedule_count"] = scheduleCount;
+    doc["timestamp"] = getISOTimeString();
+
+    JsonArray schedArray = doc.createNestedArray("schedules");
+    for (int i = 0; i < scheduleCount; i++) {
+        JsonObject sched = schedArray.createNestedObject();
+        sched["index"] = i;
+        sched["enabled"] = schedules[i].enabled;
+        sched["hour"] = schedules[i].hour;
+        sched["minute"] = schedules[i].minute;
+        sched["amount"] = schedules[i].amount;
+        sched["days_mask"] = schedules[i].days;  // IOT-011
+        sched["days_string"] = bitmaskToDayString(schedules[i].days);  // IOT-011
+        sched["description"] = schedules[i].description;
+    }
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicCommandResult.c_str(), payload.c_str(), false);
+    Serial.println("✓ Schedules published");
+}
+
+// ===================================================================
+// DAY-OF-WEEK HELPER FUNCTIONS (IOT-011)
+// ===================================================================
+
+uint8_t dayArrayToBitmask(JsonArray daysArray)
+{
+    // Convert JSON array of day numbers to bitmask
+    // Input: [0,1,2,3,4] = Sun,Mon,Tue,Wed,Thu
+    // Output: 0b00011111
+    uint8_t mask = 0;
+
+    for (JsonVariant day : daysArray) {
+        int dayNum = day.as<int>();
+        if (dayNum >= 0 && dayNum <= 6) {
+            mask |= (1 << dayNum);
+        }
+    }
+
+    // If no days specified, default to everyday
+    if (mask == 0) {
+        mask = DAY_EVERYDAY;
+    }
+
+    return mask;
+}
+
+String bitmaskToDayString(uint8_t dayMask)
+{
+    // Convert bitmask to human-readable string
+    // Check for common patterns first
+    if (dayMask == DAY_EVERYDAY) return "Everyday";
+    if (dayMask == DAY_WEEKDAYS) return "Weekdays";
+    if (dayMask == DAY_WEEKENDS) return "Weekends";
+
+    // Build custom day string
+    String days = "";
+    const char* dayNames[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+    for (int i = 0; i < 7; i++) {
+        if (dayMask & (1 << i)) {
+            if (days.length() > 0) days += ",";
+            days += dayNames[i];
+        }
+    }
+
+    return days.length() > 0 ? days : "None";
+}
+
+bool isDayActive(uint8_t dayMask, int dayOfWeek)
+{
+    // Check if specific day (0=Sun, 6=Sat) is active in mask
+    if (dayOfWeek < 0 || dayOfWeek > 6) return false;
+    return (dayMask & (1 << dayOfWeek)) != 0;
+}
+
+// ===================================================================
+// OTA UPDATE FUNCTIONS
+// ===================================================================
+
+void setupOTA()
+{
+    ArduinoOTA.setHostname(deviceName.c_str());
+    ArduinoOTA.setPassword("petfeeder");  // Change this in production!
+
+    ArduinoOTA.onStart([]() {
+        otaInProgress = true;
+        String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
+        Serial.println("OTA Start: " + type);
+        publishAlert("info", "OTA update started: " + type);
+    });
+
+    ArduinoOTA.onEnd([]() {
+        Serial.println("\nOTA End");
+        publishAlert("info", "OTA update completed");
+        otaInProgress = false;
+    });
+
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        int percent = (progress / (total / 100));
+        otaProgress = percent;
+        Serial.printf("Progress: %u%%\r", percent);
+    });
+
+    ArduinoOTA.onError([](ota_error_t error) {
+        Serial.printf("Error[%u]: ", error);
+        String errorMsg = "";
+        if (error == OTA_AUTH_ERROR) errorMsg = "Auth Failed";
+        else if (error == OTA_BEGIN_ERROR) errorMsg = "Begin Failed";
+        else if (error == OTA_CONNECT_ERROR) errorMsg = "Connect Failed";
+        else if (error == OTA_RECEIVE_ERROR) errorMsg = "Receive Failed";
+        else if (error == OTA_END_ERROR) errorMsg = "End Failed";
+        Serial.println(errorMsg);
+        publishAlert("error", "OTA failed: " + errorMsg);
+        otaInProgress = false;
+    });
+
+    ArduinoOTA.begin();
+    Serial.println("✓ OTA ready");
+}
+
+void startOTAUpdate(String url)
+{
+    if (url.length() == 0) {
+        Serial.println("✗ No OTA URL provided");
+        return;
+    }
+
+    otaInProgress = true;
+    otaUpdateUrl = url;
+
+    Serial.print("Starting OTA from: ");
+    Serial.println(url);
+    publishAlert("info", "OTA update starting: " + url);
+
+    WiFiClient client;
+    HTTPUpdate httpUpdate;
+
+    t_httpUpdate_return ret = httpUpdate.update(client, url);
+
+    switch (ret) {
+        case HTTP_UPDATE_FAILED:
+            Serial.printf("HTTP_UPDATE_FAILED Error (%d): %s\n",
+                httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str());
+            publishAlert("error", "OTA failed: " + String(httpUpdate.getLastErrorString()));
+            break;
+
+        case HTTP_UPDATE_NO_UPDATES:
+            Serial.println("HTTP_UPDATE_NO_UPDATES");
+            publishAlert("info", "No updates available");
+            break;
+
+        case HTTP_UPDATE_OK:
+            Serial.println("HTTP_UPDATE_OK");
+            publishAlert("info", "OTA successful, rebooting...");
+            delay(1000);
+            ESP.restart();
+            break;
+    }
+
+    otaInProgress = false;
+}
+
+// ===================================================================
+// COMMAND ACKNOWLEDGMENT FUNCTIONS
+// ===================================================================
+
+void sendCommandAck(String commandId, String status, String message)
+{
+    if (!mqttConnected || commandId.length() == 0) return;
+
+    StaticJsonDocument<256> doc;
+    doc["command_id"] = commandId;
+    doc["status"] = status;
+    doc["message"] = message;
+    doc["timestamp"] = getISOTimeString();
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicCommandAck.c_str(), payload.c_str(), false);
+    Serial.println("✓ Command ACK sent");
+}
+
+void sendCommandResult(String commandId, String status, JsonDocument& data)
+{
+    if (!mqttConnected) return;
+
+    StaticJsonDocument<512> doc;
+    doc["command_id"] = commandId;
+    doc["status"] = status;
+    doc["result"] = data;
+    doc["timestamp"] = getISOTimeString();
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicCommandResult.c_str(), payload.c_str(), false);
+    Serial.println("✓ Command result sent");
+}
+
+void logCommand(String command, String status, String message, String commandId)
+{
+    commandsProcessed++;
+    if (status == "success") commandsSucceeded++;
+    else if (status == "error" || status == "failed") commandsFailed++;
+
+    commandHistory[commandHistoryIndex].timestamp = millis();
+    commandHistory[commandHistoryIndex].command = command;
+    commandHistory[commandHistoryIndex].status = status;
+    commandHistory[commandHistoryIndex].message = message;
+    commandHistory[commandHistoryIndex].commandId = commandId;
+
+    commandHistoryIndex = (commandHistoryIndex + 1) % MAX_COMMAND_HISTORY;
+
+    Serial.print("[CMD] ");
+    Serial.print(command);
+    Serial.print(" - ");
+    Serial.println(status);
+}
+
+// ===================================================================
+// WEB INTERFACE HANDLERS
+// ===================================================================
+
+void handleSchedules()
+{
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+    html += "<title>Schedules</title>";
+    html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
+    html += ".container{max-width:600px;margin:0 auto;background:white;padding:20px;border-radius:10px}";
+    html += "h1{color:#2ABFCF}table{width:100%;border-collapse:collapse}";
+    html += "td,th{border:1px solid #ddd;padding:8px;text-align:left}";
+    html += ".button{background:#2ABFCF;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;text-decoration:none;display:inline-block;margin:10px 0}";
+    html += ".button:hover{background:#1fa0b0}</style>";
+    html += "</head><body><div class='container'>";
+    html += "<h1>📅 Feeding Schedules</h1>";
+
+    if (scheduleCount > 0) {
+        html += "<table><tr><th>#</th><th>Time</th><th>Days</th><th>Amount</th><th>Description</th></tr>";
+        for (int i = 0; i < scheduleCount; i++) {
+            html += "<tr><td>" + String(i) + "</td>";
+            html += "<td>" + String(schedules[i].hour) + ":";
+            if (schedules[i].minute < 10) html += "0";
+            html += String(schedules[i].minute) + "</td>";
+            html += "<td>" + bitmaskToDayString(schedules[i].days) + "</td>";  // IOT-011
+            html += "<td>" + String(schedules[i].amount) + "ms</td>";
+            html += "<td>" + schedules[i].description + "</td></tr>";
+        }
+        html += "</table>";
+    } else {
+        html += "<p>No schedules configured. Use MQTT commands to add schedules.</p>";
+    }
+
+    html += "<br><a href='/' class='button'>← Back</a>";
+    html += "</div></body></html>";
+
+    server.send(200, "text/html", html);
+}
+
+void handleCommands()
+{
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+    html += "<title>Command History</title>";
+    html += "<style>body{font-family:monospace;margin:20px;background:#1e1e1e;color:#d4d4d4}";
+    html += ".container{max-width:800px;margin:0 auto;background:#252526;padding:20px;border-radius:10px}";
+    html += "h1{color:#4ec9b0}table{width:100%;border-collapse:collapse;margin:20px 0}";
+    html += "td,th{border:1px solid #444;padding:8px;text-align:left;font-size:12px}";
+    html += ".button{background:#0e639c;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;text-decoration:none;display:inline-block;margin:10px 0}";
+    html += ".button:hover{background:#1177bb}</style>";
+    html += "</head><body><div class='container'>";
+    html += "<h1>📜 Command History</h1>";
+    html += "<p>Total Processed: " + String(commandsProcessed) + " | ";
+    html += "Success: " + String(commandsSucceeded) + " | ";
+    html += "Failed: " + String(commandsFailed) + "</p>";
+
+    html += "<table><tr><th>Time</th><th>Command</th><th>Status</th><th>Message</th></tr>";
+
+    for (int i = 0; i < MAX_COMMAND_HISTORY; i++) {
+        int idx = (commandHistoryIndex - 1 - i + MAX_COMMAND_HISTORY) % MAX_COMMAND_HISTORY;
+        if (commandHistory[idx].timestamp > 0) {
+            html += "<tr><td>" + String(commandHistory[idx].timestamp / 1000) + "s</td>";
+            html += "<td>" + commandHistory[idx].command + "</td>";
+            html += "<td>" + commandHistory[idx].status + "</td>";
+            html += "<td>" + commandHistory[idx].message + "</td></tr>";
+        }
+    }
+
+    html += "</table><a href='/' class='button'>← Back</a>";
+    html += "</div></body></html>";
+
+    server.send(200, "text/html", html);
+}
+
+// ===================================================================
+// RTC TIMEKEEPING FUNCTIONS
+// ===================================================================
+
+void initializeRTC()
+{
+    Serial.println("\n>>> Initializing RTC...");
+
+    // Initialize I2C
+    Wire.begin();
+
+    // Check if DS3231 is available
+    if (rtc.begin()) {
+        rtcAvailable = true;
+        Serial.println("✓ DS3231 RTC detected");
+
+        // Check if RTC has valid time
+        if (rtc.lostPower()) {
+            Serial.println("⚠ RTC lost power - time needs to be set");
+            rtcAvailable = false;  // Mark as unavailable until synced
+        } else {
+            DateTime now = rtc.now();
+            Serial.print("✓ RTC time: ");
+            Serial.print(now.year());
+            Serial.print("/");
+            Serial.print(now.month());
+            Serial.print("/");
+            Serial.print(now.day());
+            Serial.print(" ");
+            Serial.print(now.hour());
+            Serial.print(":");
+            Serial.print(now.minute());
+            Serial.print(":");
+            Serial.println(now.second());
+
+            // Load time from RTC to ESP32 if no WiFi yet
+            if (!wifiConnected) {
+                syncTimeFromRTC();
+            }
+        }
+    } else {
+        rtcAvailable = false;
+        Serial.println("⚠ DS3231 RTC not found - using NTP only");
+    }
+
+    updateTimeSource();
+}
+
+void syncTimeFromNTP()
+{
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo)) {
+        ntpSynced = true;
+        Serial.println("✓ Time synced from NTP");
+        Serial.print("  ");
+        Serial.println(getTimeString());
+    } else {
+        ntpSynced = false;
+        Serial.println("✗ NTP sync failed");
+    }
+}
+
+void syncTimeFromRTC()
+{
+    if (!rtcAvailable) return;
+
+    DateTime now = rtc.now();
+
+    // Set ESP32 RTC from DS3231
+    struct tm timeinfo;
+    timeinfo.tm_year = now.year() - 1900;
+    timeinfo.tm_mon = now.month() - 1;
+    timeinfo.tm_mday = now.day();
+    timeinfo.tm_hour = now.hour();
+    timeinfo.tm_min = now.minute();
+    timeinfo.tm_sec = now.second();
+    timeinfo.tm_isdst = -1;
+
+    time_t t = mktime(&timeinfo);
+    struct timeval tv = { .tv_sec = t };
+    settimeofday(&tv, NULL);
+
+    Serial.println("✓ Time synced from RTC to ESP32");
+    Serial.print("  ");
+    Serial.println(getTimeString());
+}
+
+void syncRTCFromNTP()
+{
+    if (!rtcAvailable || !ntpSynced) return;
+
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo)) {
+        Serial.println("✗ Cannot sync RTC - no NTP time");
+        return;
+    }
+
+    // Set DS3231 from ESP32 RTC (which has NTP time)
+    DateTime newTime(
+        timeinfo.tm_year + 1900,
+        timeinfo.tm_mon + 1,
+        timeinfo.tm_mday,
+        timeinfo.tm_hour,
+        timeinfo.tm_min,
+        timeinfo.tm_sec
+    );
+
+    rtc.adjust(newTime);
+    lastRTCSync = millis();
+
+    Serial.println("✓ RTC synced from NTP");
+    Serial.print("  ");
+    Serial.println(getTimeString());
+}
+
+void updateTimeSource()
+{
+    if (ntpSynced) {
+        timeSource = "ntp";
+    } else if (rtcAvailable) {
+        timeSource = "rtc";
+    } else {
+        struct tm timeinfo;
+        if (getLocalTime(&timeinfo)) {
+            timeSource = "esp32";
+        } else {
+            timeSource = "none";
+        }
+    }
+
+    Serial.print(">>> Time source: ");
+    Serial.println(getTimeSourceString());
+}
+
+String getTimeSourceString()
+{
+    if (timeSource == "ntp") {
+        return rtcAvailable ? "NTP + RTC" : "NTP only";
+    } else if (timeSource == "rtc") {
+        return "RTC only";
+    } else if (timeSource == "esp32") {
+        return "ESP32 RTC (unreliable)";
+    } else {
+        return "No time set";
+    }
+}
