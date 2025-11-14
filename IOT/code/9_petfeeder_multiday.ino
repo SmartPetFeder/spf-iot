@@ -1584,7 +1584,7 @@ void handleRoot()
 {
     String html = "<!DOCTYPE html><html><head>";
     html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-    html += "<title>PetFeeder Secure</title>";
+    html += "<title>PetFeeder Control Panel</title>";
     html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
     html += ".container{max-width:600px;margin:0 auto;background:white;padding:20px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.1)}";
     html += "h1{color:#2ABFCF}h2{color:#555;font-size:18px;margin-top:20px}";
@@ -1600,7 +1600,7 @@ void handleRoot()
     html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
     html += "setInterval(()=>{location.reload()},30000)</script>";
     html += "</head><body><div class='container'>";
-    html += "<h1>🐾 PetFeeder Secure</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel</h1>";
     html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
     html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";

@@ -1,5 +1,5 @@
 /*
- * PetFeeder - Arduino Nano ESP32 with Secure MQTT (TLS/mTLS)
+ * PetFeeder - Arduino Nano ESP32 with Remote Commands (IOT-009)
  *
  * Hardware: Arduino Nano ESP32
  * Features:
@@ -15,6 +15,9 @@
  * - Offline message buffering
  * - Web interface for local monitoring
  * - NTP time synchronization
+ * - Schedule management (up to 10 schedules)
+ * - OTA firmware updates
+ * - Command acknowledgment system
  *
  * Pin Connections:
  * - Servo Motor: D9 (GPIO9)
@@ -28,6 +31,8 @@
  * - Publish: petfeeder/{device_id}/feeding
  * - Publish: petfeeder/{device_id}/alert
  * - Publish: petfeeder/{device_id}/auth
+ * - Publish: petfeeder/{device_id}/command/ack
+ * - Publish: petfeeder/{device_id}/command/result
  * - Subscribe: petfeeder/{device_id}/command
  * - Subscribe: petfeeder/{device_id}/config
  * - Subscribe: petfeeder/{device_id}/cert_update
@@ -40,6 +45,15 @@
  * - Certificate rotation mechanism
  * - Authentication attempt logging
  * - Encrypted credentials storage
+ *
+ * Remote Commands (IOT-009):
+ * - dispense: Manual feeding with custom amounts
+ * - set_schedule: Create/update feeding schedules
+ * - get_schedule: Retrieve current schedules
+ * - delete_schedule: Remove specific schedules
+ * - adjust_serving: Modify serving size
+ * - firmware_update: OTA updates
+ * - reboot: Restart device
  */
 
 #include <ESP32Servo.h>
@@ -54,6 +68,8 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include <ArduinoOTA.h>
+#include <HTTPUpdate.h>
 #include "certs.h"  // Certificate definitions
 
 // Time definitions
@@ -88,6 +104,40 @@ int servingDelta = 150;
 int jerkPeriod = 700;
 unsigned long lastFeeding = 0;
 
+// Schedule management (IOT-009)
+#define MAX_SCHEDULES 10
+struct Schedule {
+    bool enabled;
+    int hour;
+    int minute;
+    int amount;
+    String description;
+};
+Schedule schedules[MAX_SCHEDULES];
+int scheduleCount = 0;
+unsigned long lastScheduleCheck = 0;
+const unsigned long scheduleCheckInterval = 60000;  // Check every minute
+
+// Command acknowledgment (IOT-009)
+#define MAX_COMMAND_HISTORY 20
+struct CommandLog {
+    unsigned long timestamp;
+    String command;
+    String status;
+    String message;
+    String commandId;
+};
+CommandLog commandHistory[MAX_COMMAND_HISTORY];
+int commandHistoryIndex = 0;
+unsigned long commandsProcessed = 0;
+unsigned long commandsSucceeded = 0;
+unsigned long commandsFailed = 0;
+
+// OTA Update (IOT-009)
+bool otaInProgress = false;
+String otaUpdateUrl = "";
+int otaProgress = 0;
+
 // WiFi
 WebServer server(80);
 Preferences preferences;
@@ -121,6 +171,8 @@ String topicFeeding = "";
 String topicAlert = "";
 String topicAuth = "";
 String topicCommand = "";
+String topicCommandAck = "";
+String topicCommandResult = "";
 String topicConfig = "";
 String topicCertUpdate = "";
 String topicLWT = "";
@@ -174,12 +226,13 @@ const int daylightOffset_sec = 0;
 unsigned long totalFeedings = 0;
 unsigned long manualFeedings = 0;
 unsigned long autoFeedings = 0;
+unsigned long scheduledFeedings = 0;
 unsigned long mqttCommandsReceived = 0;
 
 // Device info
 String deviceID = "";
 String deviceName = "";
-String firmwareVersion = "6.0.0-secure";
+String firmwareVersion = "7.0.0-commands";
 
 // Function prototypes
 void loadConfiguration();
@@ -201,9 +254,23 @@ void publishAuthLog(String result, String details);
 void connectToMQTT();
 void checkMqttConnection();
 void mqttCallback(char* topic, byte* payload, unsigned int length);
+void sendCommandAck(String commandId, String status, String message);
+void sendCommandResult(String commandId, String status, JsonDocument& data);
+void logCommand(String command, String status, String message, String commandId);
+void loadSchedules();
+void saveSchedules();
+void addSchedule(int hour, int minute, int amount, String description);
+void updateSchedule(int index, int hour, int minute, int amount, String description);
+void deleteSchedule(int index);
+void checkSchedules();
+void executeScheduledFeeding(int scheduleIndex);
+void adjustServing(int delta);
+void startOTAUpdate(String url);
+void setupOTA();
 void publishStatus();
 void publishFeeding(String type, int amount);
 void publishAlert(String alertType, String message);
+void publishSchedules();
 void queueMessage(String topic, String payload);
 void processMessageQueue();
 void setupWebServer();
@@ -212,6 +279,8 @@ void handleStatus();
 void handleDispense();
 void handleConfig();
 void handleSecurity();
+void handleSchedules();
+void handleCommands();
 void handleNotFound();
 void dispense(int dispenseTime);
 void jerk();
@@ -436,6 +505,8 @@ void setup()
     topicAlert = "petfeeder/" + deviceID + "/alert";
     topicAuth = "petfeeder/" + deviceID + "/auth";
     topicCommand = "petfeeder/" + deviceID + "/command";
+    topicCommandAck = "petfeeder/" + deviceID + "/command/ack";
+    topicCommandResult = "petfeeder/" + deviceID + "/command/result";
     topicConfig = "petfeeder/" + deviceID + "/config";
     topicCertUpdate = "petfeeder/" + deviceID + "/cert_update";
     topicLWT = "petfeeder/" + deviceID + "/lwt";
@@ -461,6 +532,9 @@ void setup()
     // Load configuration
     loadConfiguration();
 
+    // Load schedules
+    loadSchedules();
+
     // Load and validate certificates
     Serial.println("\n>>> Loading certificates...");
     if (loadCertificates()) {
@@ -482,6 +556,7 @@ void setup()
             configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
             delay(2000);
             setupWebServer();
+            setupOTA();
 
             Serial.print(">>> Web: http://");
             Serial.println(WiFi.localIP());
@@ -513,6 +588,8 @@ void setup()
     Serial.print("Serving time: ");
     Serial.print(servingTime);
     Serial.println(" ms");
+    Serial.print("Schedules: ");
+    Serial.println(scheduleCount);
     Serial.print("Security: ");
     Serial.println(mqttSecure ? "TLS/mTLS Enabled" : "Disabled");
     Serial.println("========================================\n");
@@ -520,6 +597,11 @@ void setup()
 
 void loop()
 {
+    // Handle OTA
+    if (wifiConnected && !otaInProgress) {
+        ArduinoOTA.handle();
+    }
+
     // BLE config mode handling
     if (bleConfigMode) {
         if (millis() - bleConfigStartTime > bleConfigTimeout) {
@@ -547,6 +629,12 @@ void loop()
         if (millis() - lastCertCheck > certCheckInterval) {
             checkCertificateExpiry();
             lastCertCheck = millis();
+        }
+
+        // Schedule check
+        if (millis() - lastScheduleCheck > scheduleCheckInterval) {
+            checkSchedules();
+            lastScheduleCheck = millis();
         }
 
         // MQTT handling
@@ -580,9 +668,7 @@ void loop()
     if (digitalRead(buttonPlusPin) == LOW) {
         delay(1000);
         if (digitalRead(buttonPlusPin) == LOW) {
-            servingTime += servingDelta;
-            Serial.print(">>> Serving +: ");
-            Serial.println(servingTime);
+            adjustServing(servingDelta);
             buzz();
             delay(500);
         }
@@ -591,17 +677,14 @@ void loop()
     if (digitalRead(buttonMinusPin) == LOW) {
         delay(1000);
         if (digitalRead(buttonMinusPin) == LOW) {
-            servingTime -= servingDelta;
-            servingTime = max(servingTime, minServing);
-            Serial.print(">>> Serving -: ");
-            Serial.println(servingTime);
+            adjustServing(-servingDelta);
             buzz();
             delay(500);
         }
     }
 
-    // Auto-dispense
-    if (millis() - lastFeeding > 12 * hour) {
+    // Auto-dispense (only if no schedules)
+    if (scheduleCount == 0 && millis() - lastFeeding > 12 * hour) {
         Serial.println("\n*** Auto-dispense ***");
         digitalWrite(ledPin, HIGH);
         dispense(servingTime);
@@ -627,6 +710,7 @@ void loadConfiguration()
     mqttConfigured = (mqttBroker.length() > 0);
 
     currentCertVersion = preferences.getString("cert_version", "1.0");
+    servingTime = preferences.getInt("serving_time", 1400);
 
     if (wifiConfigured) {
         Serial.print("WiFi SSID: ");
@@ -671,6 +755,7 @@ void clearConfiguration()
     preferences.clear();
     wifiConfigured = false;
     mqttConfigured = false;
+    scheduleCount = 0;
     Serial.println("✓ Configuration cleared");
     logAuthAttempt("CONFIG_CLEAR", "All settings cleared");
 }
@@ -1163,6 +1248,85 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
             Serial.println("Auth log requested");
             publishAuthLog("AUTH_LOG_REQUEST", "Manual request");
 
+        } else if (action == "set_schedule") {
+            String commandId = doc["command_id"] | "";
+            sendCommandAck(commandId, "received", "Processing schedule");
+
+            // Clear existing schedules
+            scheduleCount = 0;
+
+            JsonArray schedArray = doc["schedules"];
+            int added = 0;
+            for (JsonObject sched : schedArray) {
+                int hour = sched["hour"] | -1;
+                int minute = sched["minute"] | -1;
+                int amount = sched["amount"] | servingTime;
+                String desc = sched["description"] | "";
+
+                if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+                    addSchedule(hour, minute, amount, desc);
+                    added++;
+                }
+            }
+
+            StaticJsonDocument<256> result;
+            result["schedules_added"] = added;
+            result["total_schedules"] = scheduleCount;
+            sendCommandResult(commandId, "success", result);
+
+        } else if (action == "get_schedule") {
+            String commandId = doc["command_id"] | "";
+            publishSchedules();
+
+        } else if (action == "delete_schedule") {
+            String commandId = doc["command_id"] | "";
+            int index = doc["index"] | -1;
+
+            if (index >= 0 && index < scheduleCount) {
+                deleteSchedule(index);
+
+                StaticJsonDocument<256> result;
+                result["deleted_index"] = index;
+                result["remaining_schedules"] = scheduleCount;
+                sendCommandResult(commandId, "success", result);
+            } else {
+                StaticJsonDocument<256> errorDoc;
+                errorDoc["error"] = "Invalid schedule index";
+                sendCommandResult(commandId, "error", errorDoc);
+            }
+
+        } else if (action == "adjust_serving") {
+            String commandId = doc["command_id"] | "";
+            int delta = doc["delta"] | 0;
+            int prevServing = servingTime;
+
+            adjustServing(delta);
+
+            StaticJsonDocument<256> result;
+            result["previous_serving"] = prevServing;
+            result["new_serving"] = servingTime;
+            result["delta"] = delta;
+            sendCommandResult(commandId, "success", result);
+
+        } else if (action == "firmware_update") {
+            String commandId = doc["command_id"] | "";
+            String url = doc["url"] | "";
+
+            if (url.length() > 0) {
+                sendCommandAck(commandId, "received", "OTA update initiated");
+                startOTAUpdate(url);
+            } else {
+                StaticJsonDocument<256> errorDoc;
+                errorDoc["error"] = "No URL provided";
+                sendCommandResult(commandId, "error", errorDoc);
+            }
+
+        } else if (action == "reboot") {
+            String commandId = doc["command_id"] | "";
+            sendCommandAck(commandId, "success", "Rebooting in 5 seconds");
+            delay(5000);
+            ESP.restart();
+
         } else {
             Serial.println("✗ Unknown action");
             publishAlert("error", "Unknown command: " + action);
@@ -1332,6 +1496,8 @@ void setupWebServer()
     server.on("/dispense", handleDispense);
     server.on("/config", handleConfig);
     server.on("/security", handleSecurity);
+    server.on("/schedules", handleSchedules);
+    server.on("/commands", handleCommands);
     server.onNotFound(handleNotFound);
     server.begin();
 }
@@ -1340,7 +1506,7 @@ void handleRoot()
 {
     String html = "<!DOCTYPE html><html><head>";
     html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-    html += "<title>PetFeeder Secure</title>";
+    html += "<title>PetFeeder Control Panel</title>";
     html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
     html += ".container{max-width:600px;margin:0 auto;background:white;padding:20px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.1)}";
     html += "h1{color:#2ABFCF}h2{color:#555;font-size:18px;margin-top:20px}";
@@ -1356,7 +1522,7 @@ void handleRoot()
     html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
     html += "setInterval(()=>{location.reload()},30000)</script>";
     html += "</head><body><div class='container'>";
-    html += "<h1>🐾 PetFeeder Secure</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel</h1>";
     html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
     html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";
@@ -1375,11 +1541,14 @@ void handleRoot()
     html += "<div class='stats'>";
     html += "<div class='stat-box'><div class='stat-value'>" + String(totalFeedings) + "</div>Total</div>";
     html += "<div class='stat-box'><div class='stat-value'>" + String(manualFeedings) + "</div>Manual</div>";
-    html += "<div class='stat-box'><div class='stat-value'>" + String(autoFeedings) + "</div>Auto</div>";
+    html += "<div class='stat-box'><div class='stat-value'>" + String(scheduledFeedings) + "</div>Scheduled</div>";
     html += "<div class='stat-box'><div class='stat-value'>" + String(servingTime) + "ms</div>Serving</div>";
+    html += "<div class='stat-box'><div class='stat-value'>" + String(scheduleCount) + "</div>Schedules</div>";
     html += "</div>";
     html += "<button class='button' onclick='dispense()'>🍽️ Feed</button>";
     html += "<button class='button' onclick='location.reload()'>🔄 Refresh</button>";
+    html += "<button class='button' onclick='location.href=\"/schedules\"'>📅 Schedules</button>";
+    html += "<button class='button' onclick='location.href=\"/commands\"'>📜 Commands</button>";
     html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
     html += "</div></body></html>";
 
@@ -1570,4 +1739,427 @@ String getCertificateInfo()
     info += "Valid From: " + String(certInfo.validFrom) + "\n";
     info += "Valid To: " + String(certInfo.validTo) + "\n";
     return info;
+}
+
+// ===================================================================
+// SCHEDULE MANAGEMENT FUNCTIONS
+// ===================================================================
+
+void loadSchedules()
+{
+    scheduleCount = preferences.getInt("schedule_count", 0);
+    Serial.print("Loading ");
+    Serial.print(scheduleCount);
+    Serial.println(" schedules...");
+
+    for (int i = 0; i < scheduleCount && i < MAX_SCHEDULES; i++) {
+        String prefix = "sch_" + String(i) + "_";
+        schedules[i].enabled = preferences.getBool((prefix + "en").c_str(), false);
+        schedules[i].hour = preferences.getInt((prefix + "h").c_str(), 0);
+        schedules[i].minute = preferences.getInt((prefix + "m").c_str(), 0);
+        schedules[i].amount = preferences.getInt((prefix + "a").c_str(), servingTime);
+        schedules[i].description = preferences.getString((prefix + "d").c_str(), "");
+
+        if (schedules[i].enabled) {
+            Serial.print("  [");
+            Serial.print(i);
+            Serial.print("] ");
+            Serial.print(schedules[i].hour);
+            Serial.print(":");
+            if (schedules[i].minute < 10) Serial.print("0");
+            Serial.print(schedules[i].minute);
+            Serial.print(" - ");
+            Serial.print(schedules[i].amount);
+            Serial.print("ms - ");
+            Serial.println(schedules[i].description);
+        }
+    }
+}
+
+void saveSchedules()
+{
+    preferences.putInt("schedule_count", scheduleCount);
+
+    for (int i = 0; i < scheduleCount && i < MAX_SCHEDULES; i++) {
+        String prefix = "sch_" + String(i) + "_";
+        preferences.putBool((prefix + "en").c_str(), schedules[i].enabled);
+        preferences.putInt((prefix + "h").c_str(), schedules[i].hour);
+        preferences.putInt((prefix + "m").c_str(), schedules[i].minute);
+        preferences.putInt((prefix + "a").c_str(), schedules[i].amount);
+        preferences.putString((prefix + "d").c_str(), schedules[i].description);
+    }
+
+    Serial.print("✓ Saved ");
+    Serial.print(scheduleCount);
+    Serial.println(" schedules");
+}
+
+void addSchedule(int hour, int minute, int amount, String description)
+{
+    if (scheduleCount >= MAX_SCHEDULES) {
+        Serial.println("✗ Schedule limit reached");
+        return;
+    }
+
+    schedules[scheduleCount].enabled = true;
+    schedules[scheduleCount].hour = hour;
+    schedules[scheduleCount].minute = minute;
+    schedules[scheduleCount].amount = amount;
+    schedules[scheduleCount].description = description;
+    scheduleCount++;
+
+    saveSchedules();
+
+    Serial.print("✓ Schedule added: ");
+    Serial.print(hour);
+    Serial.print(":");
+    if (minute < 10) Serial.print("0");
+    Serial.println(minute);
+}
+
+void updateSchedule(int index, int hour, int minute, int amount, String description)
+{
+    if (index < 0 || index >= scheduleCount) {
+        Serial.println("✗ Invalid schedule index");
+        return;
+    }
+
+    schedules[index].hour = hour;
+    schedules[index].minute = minute;
+    schedules[index].amount = amount;
+    schedules[index].description = description;
+
+    saveSchedules();
+
+    Serial.print("✓ Schedule updated: ");
+    Serial.println(index);
+}
+
+void deleteSchedule(int index)
+{
+    if (index < 0 || index >= scheduleCount) {
+        Serial.println("✗ Invalid schedule index");
+        return;
+    }
+
+    // Shift schedules down
+    for (int i = index; i < scheduleCount - 1; i++) {
+        schedules[i] = schedules[i + 1];
+    }
+    scheduleCount--;
+
+    saveSchedules();
+
+    Serial.print("✓ Schedule deleted: ");
+    Serial.println(index);
+}
+
+void checkSchedules()
+{
+    if (scheduleCount == 0) return;
+
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo)) {
+        return;  // Time not set
+    }
+
+    int currentHour = timeinfo.tm_hour;
+    int currentMinute = timeinfo.tm_min;
+
+    for (int i = 0; i < scheduleCount; i++) {
+        if (schedules[i].enabled &&
+            schedules[i].hour == currentHour &&
+            schedules[i].minute == currentMinute) {
+
+            // Check if already fed this minute
+            static int lastFedMinute = -1;
+            static int lastFedHour = -1;
+
+            if (lastFedHour != currentHour || lastFedMinute != currentMinute) {
+                executeScheduledFeeding(i);
+                lastFedHour = currentHour;
+                lastFedMinute = currentMinute;
+            }
+        }
+    }
+}
+
+void executeScheduledFeeding(int scheduleIndex)
+{
+    Serial.print("\n*** Scheduled feeding [");
+    Serial.print(scheduleIndex);
+    Serial.println("] ***");
+
+    digitalWrite(ledPin, HIGH);
+    dispense(schedules[scheduleIndex].amount);
+    scheduledFeedings++;
+    publishFeeding("scheduled", schedules[scheduleIndex].amount);
+    digitalWrite(ledPin, LOW);
+
+    String msg = "Schedule " + String(scheduleIndex) + ": " + schedules[scheduleIndex].description;
+    publishAlert("info", msg);
+}
+
+void adjustServing(int delta)
+{
+    servingTime += delta;
+    servingTime = max(servingTime, minServing);
+    servingTime = min(servingTime, 5000);
+
+    preferences.putInt("serving_time", servingTime);
+
+    Serial.print(">>> Serving: ");
+    Serial.print(servingTime);
+    Serial.print("ms (");
+    Serial.print(delta > 0 ? "+" : "");
+    Serial.print(delta);
+    Serial.println(")");
+
+    publishStatus();
+}
+
+void publishSchedules()
+{
+    if (!mqttConnected) return;
+
+    StaticJsonDocument<1024> doc;
+    doc["device"] = deviceID;
+    doc["schedule_count"] = scheduleCount;
+    doc["timestamp"] = getISOTimeString();
+
+    JsonArray schedArray = doc.createNestedArray("schedules");
+    for (int i = 0; i < scheduleCount; i++) {
+        JsonObject sched = schedArray.createNestedObject();
+        sched["index"] = i;
+        sched["enabled"] = schedules[i].enabled;
+        sched["hour"] = schedules[i].hour;
+        sched["minute"] = schedules[i].minute;
+        sched["amount"] = schedules[i].amount;
+        sched["description"] = schedules[i].description;
+    }
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicCommandResult.c_str(), payload.c_str(), false);
+    Serial.println("✓ Schedules published");
+}
+
+// ===================================================================
+// OTA UPDATE FUNCTIONS
+// ===================================================================
+
+void setupOTA()
+{
+    ArduinoOTA.setHostname(deviceName.c_str());
+    ArduinoOTA.setPassword("petfeeder");  // Change this in production!
+
+    ArduinoOTA.onStart([]() {
+        otaInProgress = true;
+        String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
+        Serial.println("OTA Start: " + type);
+        publishAlert("info", "OTA update started: " + type);
+    });
+
+    ArduinoOTA.onEnd([]() {
+        Serial.println("\nOTA End");
+        publishAlert("info", "OTA update completed");
+        otaInProgress = false;
+    });
+
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        int percent = (progress / (total / 100));
+        otaProgress = percent;
+        Serial.printf("Progress: %u%%\r", percent);
+    });
+
+    ArduinoOTA.onError([](ota_error_t error) {
+        Serial.printf("Error[%u]: ", error);
+        String errorMsg = "";
+        if (error == OTA_AUTH_ERROR) errorMsg = "Auth Failed";
+        else if (error == OTA_BEGIN_ERROR) errorMsg = "Begin Failed";
+        else if (error == OTA_CONNECT_ERROR) errorMsg = "Connect Failed";
+        else if (error == OTA_RECEIVE_ERROR) errorMsg = "Receive Failed";
+        else if (error == OTA_END_ERROR) errorMsg = "End Failed";
+        Serial.println(errorMsg);
+        publishAlert("error", "OTA failed: " + errorMsg);
+        otaInProgress = false;
+    });
+
+    ArduinoOTA.begin();
+    Serial.println("✓ OTA ready");
+}
+
+void startOTAUpdate(String url)
+{
+    if (url.length() == 0) {
+        Serial.println("✗ No OTA URL provided");
+        return;
+    }
+
+    otaInProgress = true;
+    otaUpdateUrl = url;
+
+    Serial.print("Starting OTA from: ");
+    Serial.println(url);
+    publishAlert("info", "OTA update starting: " + url);
+
+    WiFiClient client;
+    HTTPUpdate httpUpdate;
+
+    t_httpUpdate_return ret = httpUpdate.update(client, url);
+
+    switch (ret) {
+        case HTTP_UPDATE_FAILED:
+            Serial.printf("HTTP_UPDATE_FAILED Error (%d): %s\n",
+                httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str());
+            publishAlert("error", "OTA failed: " + String(httpUpdate.getLastErrorString()));
+            break;
+
+        case HTTP_UPDATE_NO_UPDATES:
+            Serial.println("HTTP_UPDATE_NO_UPDATES");
+            publishAlert("info", "No updates available");
+            break;
+
+        case HTTP_UPDATE_OK:
+            Serial.println("HTTP_UPDATE_OK");
+            publishAlert("info", "OTA successful, rebooting...");
+            delay(1000);
+            ESP.restart();
+            break;
+    }
+
+    otaInProgress = false;
+}
+
+// ===================================================================
+// COMMAND ACKNOWLEDGMENT FUNCTIONS
+// ===================================================================
+
+void sendCommandAck(String commandId, String status, String message)
+{
+    if (!mqttConnected || commandId.length() == 0) return;
+
+    StaticJsonDocument<256> doc;
+    doc["command_id"] = commandId;
+    doc["status"] = status;
+    doc["message"] = message;
+    doc["timestamp"] = getISOTimeString();
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicCommandAck.c_str(), payload.c_str(), false);
+    Serial.println("✓ Command ACK sent");
+}
+
+void sendCommandResult(String commandId, String status, JsonDocument& data)
+{
+    if (!mqttConnected) return;
+
+    StaticJsonDocument<512> doc;
+    doc["command_id"] = commandId;
+    doc["status"] = status;
+    doc["result"] = data;
+    doc["timestamp"] = getISOTimeString();
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicCommandResult.c_str(), payload.c_str(), false);
+    Serial.println("✓ Command result sent");
+}
+
+void logCommand(String command, String status, String message, String commandId)
+{
+    commandsProcessed++;
+    if (status == "success") commandsSucceeded++;
+    else if (status == "error" || status == "failed") commandsFailed++;
+
+    commandHistory[commandHistoryIndex].timestamp = millis();
+    commandHistory[commandHistoryIndex].command = command;
+    commandHistory[commandHistoryIndex].status = status;
+    commandHistory[commandHistoryIndex].message = message;
+    commandHistory[commandHistoryIndex].commandId = commandId;
+
+    commandHistoryIndex = (commandHistoryIndex + 1) % MAX_COMMAND_HISTORY;
+
+    Serial.print("[CMD] ");
+    Serial.print(command);
+    Serial.print(" - ");
+    Serial.println(status);
+}
+
+// ===================================================================
+// WEB INTERFACE HANDLERS
+// ===================================================================
+
+void handleSchedules()
+{
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+    html += "<title>Schedules</title>";
+    html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
+    html += ".container{max-width:600px;margin:0 auto;background:white;padding:20px;border-radius:10px}";
+    html += "h1{color:#2ABFCF}table{width:100%;border-collapse:collapse}";
+    html += "td,th{border:1px solid #ddd;padding:8px;text-align:left}";
+    html += ".button{background:#2ABFCF;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;text-decoration:none;display:inline-block;margin:10px 0}";
+    html += ".button:hover{background:#1fa0b0}</style>";
+    html += "</head><body><div class='container'>";
+    html += "<h1>📅 Feeding Schedules</h1>";
+
+    if (scheduleCount > 0) {
+        html += "<table><tr><th>#</th><th>Time</th><th>Amount</th><th>Description</th></tr>";
+        for (int i = 0; i < scheduleCount; i++) {
+            html += "<tr><td>" + String(i) + "</td>";
+            html += "<td>" + String(schedules[i].hour) + ":";
+            if (schedules[i].minute < 10) html += "0";
+            html += String(schedules[i].minute) + "</td>";
+            html += "<td>" + String(schedules[i].amount) + "ms</td>";
+            html += "<td>" + schedules[i].description + "</td></tr>";
+        }
+        html += "</table>";
+    } else {
+        html += "<p>No schedules configured. Use MQTT commands to add schedules.</p>";
+    }
+
+    html += "<br><a href='/' class='button'>← Back</a>";
+    html += "</div></body></html>";
+
+    server.send(200, "text/html", html);
+}
+
+void handleCommands()
+{
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+    html += "<title>Command History</title>";
+    html += "<style>body{font-family:monospace;margin:20px;background:#1e1e1e;color:#d4d4d4}";
+    html += ".container{max-width:800px;margin:0 auto;background:#252526;padding:20px;border-radius:10px}";
+    html += "h1{color:#4ec9b0}table{width:100%;border-collapse:collapse;margin:20px 0}";
+    html += "td,th{border:1px solid #444;padding:8px;text-align:left;font-size:12px}";
+    html += ".button{background:#0e639c;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;text-decoration:none;display:inline-block;margin:10px 0}";
+    html += ".button:hover{background:#1177bb}</style>";
+    html += "</head><body><div class='container'>";
+    html += "<h1>📜 Command History</h1>";
+    html += "<p>Total Processed: " + String(commandsProcessed) + " | ";
+    html += "Success: " + String(commandsSucceeded) + " | ";
+    html += "Failed: " + String(commandsFailed) + "</p>";
+
+    html += "<table><tr><th>Time</th><th>Command</th><th>Status</th><th>Message</th></tr>";
+
+    for (int i = 0; i < MAX_COMMAND_HISTORY; i++) {
+        int idx = (commandHistoryIndex - 1 - i + MAX_COMMAND_HISTORY) % MAX_COMMAND_HISTORY;
+        if (commandHistory[idx].timestamp > 0) {
+            html += "<tr><td>" + String(commandHistory[idx].timestamp / 1000) + "s</td>";
+            html += "<td>" + commandHistory[idx].command + "</td>";
+            html += "<td>" + commandHistory[idx].status + "</td>";
+            html += "<td>" + commandHistory[idx].message + "</td></tr>";
+        }
+    }
+
+    html += "</table><a href='/' class='button'>← Back</a>";
+    html += "</div></body></html>";
+
+    server.send(200, "text/html", html);
 }
