@@ -1,0 +1,28 @@
+# WiFi Credentials - NEVER commit these!
+IOT/code/config.h
+
+# Security Certificates - NEVER commit these!
+IOT/code/certs.h
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Build files
+*.bin
+*.hex
+*.elf
+build/
+
+# OS files
+.DS_Store
+Thumbs.db
