@@ -2,15 +2,20 @@
 
 ## 📦 Choose Your Version
 
-We provide **5 versions** of the PetFeeder firmware. Pick the one that fits your needs:
+We provide **10 versions** of the PetFeeder firmware. Pick the one that fits your needs:
 
 | Version | Best For | Complexity | Setup Time |
 |---------|----------|------------|------------|
-| **1. Servo Motor** | Initial servo testing | ⭐ Very Easy | 2 min |
-| **2. Basic ESP32** | Hardware testing | ⭐ Easy | 5 min |
-| **3. WiFi** | Home network, single device | ⭐⭐ Medium | 10 min |
-| **4. BLE Provisioning** | Multiple devices, no hardcoding | ⭐⭐⭐ Advanced | 15 min |
-| **5. MQTT** | Cloud integration, IoT platforms | ⭐⭐⭐⭐ Expert | 20 min |
+| **01. Servo Motor** | Initial servo testing | ⭐ Very Easy | 2 min |
+| **02. Basic ESP32** | Hardware testing | ⭐ Easy | 5 min |
+| **03. WiFi** | Home network with config.h | ⭐⭐ Medium | 10 min |
+| **04. BLE Provisioning** | Multiple devices, no hardcoding | ⭐⭐⭐ Advanced | 15 min |
+| **05. MQTT** | Basic MQTT (no TLS) | ⭐⭐⭐ Advanced | 20 min |
+| **06. Secure MQTT** | HiveMQ Cloud with TLS | ⭐⭐⭐⭐ Expert | 25 min |
+| **07. Remote Commands** | MQTT + remote control | ⭐⭐⭐⭐ Expert | 25 min |
+| **08. RTC Timekeeping** | Accurate scheduling with RTC | ⭐⭐⭐⭐ Expert | 30 min |
+| **09. Multi-Day Schedule** | Day-specific schedules | ⭐⭐⭐⭐ Expert | 30 min |
+| **10. Feeding History** | Complete with history tracking | ⭐⭐⭐⭐⭐ Expert | 35 min |
 
 ---
 
@@ -66,10 +71,10 @@ We provide **5 versions** of the PetFeeder firmware. Pick the one that fits your
 
 ---
 
-## Version 3: WiFi (Hardcoded Credentials)
+## Version 3: WiFi (config.h Configuration)
 
-**File:** `3_petfeeder_wifi.ino`
-**Config:** `config.h`
+**File:** `03_petfeeder_wifi.ino`
+**Config:** `config.h` (copy from `config.h.template`)
 
 ### Features
 ✅ All basic features
@@ -79,31 +84,33 @@ We provide **5 versions** of the PetFeeder firmware. Pick the one that fits your
 ✅ REST API
 ✅ Time synchronization (NTP)
 ✅ Statistics tracking
-❌ Hardcoded credentials
+✅ Configuration file (no hardcoding in .ino)
 
 ### When to Use
 - Single device at home
 - Have access to Arduino IDE
-- Okay editing code files
+- Prefer configuration files over code editing
 - Quick WiFi setup
 
 ### Setup
-1. Edit `config.h` with WiFi credentials:
+1. Copy `config.h.template` to `config.h`
+2. Edit `config.h` with your credentials:
    ```cpp
    #define WIFI_SSID     "YourNetwork"
    #define WIFI_PASSWORD "YourPassword"
    ```
-2. Upload `3_petfeeder_wifi.ino`
-3. Open Serial Monitor for IP address
-4. Access web interface
+3. Upload `03_petfeeder_wifi.ino`
+4. Open Serial Monitor for IP address
+5. Access web interface
 
-📖 **Full Guide:** `3_WIFI_SETUP.md`
+📖 **Full Guide:** `03_WIFI_SETUP.md`
 
 ---
 
 ## Version 4: BLE Provisioning (No Hardcoding!)
 
-**File:** `4_petfeeder_ble_provisioning.ino`
+**File:** `04_petfeeder_ble_provisioning.ino`
+**Config:** `config.h` (provides defaults, can be overridden via BLE)
 
 ### Features
 ✅ All WiFi features
@@ -122,49 +129,75 @@ We provide **5 versions** of the PetFeeder firmware. Pick the one that fits your
 - Don't want credentials in code
 
 ### Setup
-1. Upload `4_petfeeder_ble_provisioning.ino`
+1. Upload `04_petfeeder_ble_provisioning.ino`
 2. Install "nRF Connect" app on phone
 3. Connect via Bluetooth
 4. Send WiFi credentials
 5. Done!
 
-📖 **Full Guide:** `4_BLE_PROVISIONING.md`
+📖 **Full Guide:** `04_BLE_PROVISIONING.md`
 
 ---
 
-## Version 5: MQTT Cloud Integration ⭐ NEW!
+## Version 5-10: MQTT & Advanced Features ⭐ RECOMMENDED!
 
-**File:** `5_petfeeder_mqtt.ino`
+### Version 05: Basic MQTT (No TLS)
 
-### Features
-✅ All BLE Provisioning features
-✅ MQTT cloud connectivity
+**File:** `05_petfeeder_mqtt.ino`
+**Config:** `config.h` (WiFi + MQTT broker settings)
+
+**Features:**
+✅ All BLE features
+✅ Basic MQTT connectivity (no TLS)
 ✅ Real-time status publishing
 ✅ Remote commands via MQTT
 ✅ Offline message buffering
-✅ IoT platform integration (AWS, Azure, etc.)
-✅ Mobile app backend ready
-✅ Multi-device fleet management
-✅ Data analytics ready
 
-### When to Use
-- Cloud integration needed
-- Building mobile app
-- Want remote access from anywhere
-- Need data analytics
-- Managing multiple feeders
-- Enterprise deployment
+**Note:** For HiveMQ Cloud, use version 06+ which supports TLS.
 
-### Setup
-1. Setup MQTT broker (Mosquitto, HiveMQ, AWS IoT)
-2. Upload `5_petfeeder_mqtt.ino`
-3. Configure via BLE:
-   - WiFi credentials
-   - MQTT broker address
-   - MQTT credentials (optional)
-4. Test with MQTT Explorer
+---
 
-📖 **Full Guide:** `5_MQTT_SETUP.md`
+### Version 06: Secure MQTT with TLS ⭐ HiveMQ Ready!
+
+**File:** `06_petfeeder_secure.ino`
+**Config:** `config.h` (includes HiveMQ Cloud settings!)
+
+**Features:**
+✅ All version 05 features
+✅ **TLS/SSL encryption**
+✅ **HiveMQ Cloud support**
+✅ X.509 certificate authentication
+✅ Secure credential storage
+✅ Certificate rotation
+✅ Authentication logging
+
+**Perfect For:**
+- **HiveMQ Cloud** (pre-configured in config.h!)
+- Production deployments
+- Secure cloud connectivity
+- AWS IoT Core, Azure IoT Hub
+
+**Setup:**
+1. Copy `config.h.template` to `config.h`
+2. Edit with your HiveMQ Cloud credentials:
+   ```cpp
+   #define MQTT_BROKER   "your-cluster.s1.eu.hivemq.cloud"
+   #define MQTT_USER     "your-username"
+   #define MQTT_PASSWORD "your-password"
+   ```
+3. Upload `06_petfeeder_secure.ino`
+4. Connect automatically!
+
+---
+
+### Version 07-10: Advanced Features
+
+**07: Remote Commands** - Schedule management, OTA updates, command acknowledgment
+**08: RTC Timekeeping** - DS3231 RTC support, accurate scheduling
+**09: Multi-Day Scheduling** - Day-of-week specific schedules (Mon-Sun)
+**10: Feeding History** - Complete with 100-event circular buffer, history tracking
+
+📖 **Full Guides:** `05_MQTT_SETUP.md`, `06_DEVICE_AUTH_SECURITY.md`, `07_REMOTE_COMMANDS.md`, `08_RTC_TIMEKEEPING.md`, `09_MULTI_SCHEDULE.md`, `10_FEEDING_HISTORY.md`
 
 ---
 
@@ -195,30 +228,30 @@ We provide **5 versions** of the PetFeeder firmware. Pick the one that fits your
 
 ### Week 1: Hardware Testing
 ```
-Start: Version 1 (Servo Motor)
-Goal: Verify servo works
-Time: 1 hour
-```
-
-### Week 2: ESP32 Integration
-```
-Upgrade: Version 2 (Basic ESP32)
-Goal: Test all buttons and auto-feeding
+Start: Version 01-02 (Servo Motor → Basic ESP32)
+Goal: Verify hardware works
 Time: 2 hours
 ```
 
-### Week 3: Local Network
+### Week 2: Local Network
 ```
-Upgrade: Version 3 (WiFi) or Version 4 (BLE)
+Upgrade: Version 03-04 (WiFi → BLE Provisioning)
 Goal: Remote control via web interface
 Time: 3 hours
 ```
 
-### Week 4: Cloud Integration
+### Week 3: HiveMQ Cloud Integration ⭐ Recommended!
 ```
-Upgrade: Version 5 (MQTT)
-Goal: Cloud connectivity and remote access
+Upgrade: Version 06 (Secure MQTT with HiveMQ)
+Goal: Cloud connectivity with TLS
 Time: 4 hours
+```
+
+### Week 4: Advanced Features
+```
+Upgrade: Version 10 (Complete System)
+Goal: Full featured PetFeeder with history
+Time: 5 hours
 ```
 
 ---
@@ -234,14 +267,22 @@ Time: 4 hours
 ✅ Done in 5 minutes!
 ```
 
-### Option B: Production Deployment (V5)
+### Option B: HiveMQ Cloud Deployment (V06) ⭐ Recommended!
 ```
-1. Setup MQTT broker (Mosquitto or HiveMQ)
-2. Upload 5_petfeeder_mqtt.ino
-3. Open nRF Connect app
-4. Configure WiFi + MQTT via BLE
-5. Test with MQTT Explorer
-✅ Done in 20 minutes!
+1. Sign up for HiveMQ Cloud (free tier)
+2. Copy config.h.template to config.h
+3. Edit config.h with HiveMQ credentials
+4. Upload 06_petfeeder_secure.ino
+5. Device connects automatically!
+✅ Done in 15 minutes with config.h!
+```
+
+### Option C: Full Production (V10)
+```
+1. Complete Option B setup
+2. Upload 10_petfeeder_history.ino
+3. Get full features: schedules, history, RTC
+✅ Production-ready PetFeeder!
 ```
 
 ---
@@ -394,35 +435,36 @@ Install via: `Sketch > Include Library > Manage Libraries`
 ## FAQ
 
 **Q: Which version should I start with?**
-A: Start with V2 (Basic) to test hardware, then upgrade to V5 (MQTT) for full features.
+A: Start with V02 (Basic) to test hardware, then upgrade to V06 (HiveMQ) or V10 (Complete) for full features.
+
+**Q: What's the easiest way to set up HiveMQ Cloud?**
+A: Use V06 or later with config.h! Just copy config.h.template, add your HiveMQ credentials, and upload. No BLE configuration needed!
 
 **Q: Can I switch between versions?**
-A: Yes! Just upload different firmware. (V4-5 will keep stored credentials)
+A: Yes! Just upload different firmware. (V04-10 will keep stored credentials)
 
-**Q: Do I need MQTT broker for V5?**
-A: Yes, but you can use free options like local Mosquitto or HiveMQ Cloud.
+**Q: Do I need MQTT broker for V05-10?**
+A: Yes, but V06-10 are pre-configured for HiveMQ Cloud (free tier available)!
 
-**Q: Can I use V5 without MQTT?**
-A: Yes! It works like V4 if MQTT is not configured. Web interface still available.
+**Q: Can I use config.h for all settings?**
+A: Yes! V03-10 all use config.h for WiFi. V06-10 also use config.h for MQTT settings with HiveMQ defaults.
 
-**Q: What's the difference between V4 and V5?**
-A: V5 adds MQTT for cloud connectivity. V4 is local network only.
+**Q: What's the difference between V05 and V06?**
+A: V05 = Basic MQTT (no TLS). V06+ = Secure MQTT with TLS, perfect for HiveMQ Cloud!
 
-**Q: How do I update from V4 to V5?**
-A: Just upload V5 firmware. Your WiFi credentials are preserved. Add MQTT via BLE.
-
-**Q: Is V5 secure?**
-A: Basic version uses no TLS. Suitable for private networks. For production, implement TLS/certificates.
+**Q: Which version supports HiveMQ Cloud?**
+A: V06-10 all support HiveMQ Cloud with TLS and are pre-configured in config.h!
 
 **Q: Can I control multiple feeders?**
-A: Yes with V5! Each device has unique ID. Control all via MQTT.
+A: Yes with V06-10! Each device has unique ID. Control all via MQTT.
 
-**Q: Does V5 work offline?**
-A: Yes! Queues messages when offline, sends when reconnected. Local web interface always works.
+**Q: What's the most complete version?**
+A: V10 (Feeding History) has everything: TLS, commands, RTC, schedules, and history tracking.
 
 ---
 
-**Last Updated:** 2025-11-13
-**Current Version:** 5.0 - MQTT Integration
+**Last Updated:** 2025-11-16
+**Current Version:** 10.0 - Complete System with History
 **Hardware:** Arduino Nano ESP32
-**Latest Features:** Cloud integration, MQTT messaging, Offline buffering
+**Latest Features:** HiveMQ Cloud (config.h), TLS/SSL, Multi-day schedules, Feeding history, RTC timekeeping
+**Recommended:** V06 (HiveMQ Cloud) or V10 (Complete)

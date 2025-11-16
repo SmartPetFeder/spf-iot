@@ -2,15 +2,26 @@
 
 ## Overview
 
-This guide explains how to add **MQTT (Message Queuing Telemetry Transport)** cloud connectivity to your PetFeeder, enabling:
+This guide covers MQTT integration for PetFeeder **versions 05-10**. For the easiest setup with **HiveMQ Cloud**, use **version 06 or later** which includes TLS support and pre-configured settings in `config.h`!
+
+### Available MQTT Versions
+
+| Version | Features | TLS | HiveMQ Ready | Recommended |
+|---------|----------|-----|--------------|-------------|
+| **05** | Basic MQTT | ❌ No | ❌ No | Testing only |
+| **06** | Secure MQTT | ✅ Yes | ✅ Yes | ⭐ Recommended |
+| **07-10** | Advanced features + MQTT | ✅ Yes | ✅ Yes | Production |
+
+### Features
 
 ✅ **Real-time status updates** - Monitor device status remotely
 ✅ **Remote commands** - Control feeder from anywhere
-✅ **Cloud integration** - Connect to IoT platforms (AWS IoT, Azure, etc.)
+✅ **Cloud integration** - HiveMQ Cloud, AWS IoT, Azure, etc.
 ✅ **Mobile app backend** - Build custom apps
 ✅ **Data analytics** - Track feeding patterns over time
 ✅ **Offline buffering** - Messages queue when disconnected
 ✅ **Multiple device management** - Control fleet of feeders
+✅ **config.h configuration** - Pre-configured for HiveMQ Cloud!
 
 ## What is MQTT?
 
@@ -64,7 +75,57 @@ Choose one:
 
 ## Quick Start
 
-### Option 1: Local Mosquitto Broker (Recommended for Testing)
+### Option 1: HiveMQ Cloud with config.h ⭐ RECOMMENDED!
+
+**Best for:** Production, cloud connectivity, secure communication
+
+#### Step 1: Sign up for HiveMQ Cloud
+
+1. Go to https://console.hivemq.cloud/
+2. Create free account
+3. Create cluster (free tier)
+4. Note your credentials:
+   - **Cluster URL:** `abc123.s1.eu.hivemq.cloud`
+   - **Port:** `8883` (TLS)
+   - **Username:** (generated)
+   - **Password:** (generated)
+
+#### Step 2: Configure with config.h
+
+1. Navigate to `IOT/code/`
+2. Copy `config.h.template` to `config.h`
+3. Edit `config.h`:
+
+```cpp
+// WiFi credentials
+#define WIFI_SSID     "YourNetworkName"
+#define WIFI_PASSWORD "YourWiFiPassword"
+
+// HiveMQ Cloud Configuration
+#define MQTT_BROKER   "abc123.s1.eu.hivemq.cloud"  // Your cluster URL
+#define MQTT_PORT     8883                          // HiveMQ uses 8883
+#define MQTT_USER     "your-username"               // From HiveMQ console
+#define MQTT_PASSWORD "your-password"               // From HiveMQ console
+#define MQTT_SECURE   true                          // Always true for HiveMQ
+```
+
+#### Step 3: Upload Firmware
+
+1. Open `06_petfeeder_secure.ino` (or any version 06-10)
+2. Upload to your ESP32
+3. Done! Device connects automatically
+
+**Serial Monitor Output:**
+```
+✓ WiFi connected
+✓ MQTT connecting to abc123.s1.eu.hivemq.cloud:8883
+✓ MQTT connected (TLS)
+✓ Ready!
+```
+
+---
+
+### Option 2: Local Mosquitto Broker (For Testing)
 
 #### Install Mosquitto
 
@@ -111,32 +172,36 @@ ipconfig
 
 Example: `192.168.1.100`
 
-### Option 2: HiveMQ Cloud (Free Tier)
+### Option 3: BLE Configuration (Alternative Method)
 
-1. Go to https://www.hivemq.com/mqtt-cloud-broker/
-2. Click "Try for Free"
-3. Create account
-4. Create cluster (free tier)
-5. Note credentials:
-   - **Broker:** `your-cluster.hivemq.cloud`
-   - **Port:** `8883` (TLS) or `1883`
-   - **Username:** Generated
-   - **Password:** Generated
+**Note:** config.h method (Option 1) is easier! Use BLE if you need to reconfigure without re-uploading.
 
-### Option 3: AWS IoT Core
+1. Upload firmware without editing config.h (uses template defaults)
+2. Use nRF Connect app to configure via BLE
+3. Write WiFi and MQTT settings via BLE characteristics
+
+See original BLE configuration section below for details.
+
+### Option 4: AWS IoT Core
 
 See AWS IoT Core section below for detailed setup.
 
 ## Configuration
 
-### Step 1: Upload MQTT Firmware
+### Step 1: Choose and Upload MQTT Firmware
+
+**Recommended for HiveMQ Cloud:** Use version 06 or later
 
 1. Open Arduino IDE
-2. Open `IOT/code/5_petfeeder_mqtt.ino`
+2. Choose your version:
+   - `05_petfeeder_mqtt.ino` - Basic MQTT (no TLS)
+   - `06_petfeeder_secure.ino` - Secure MQTT with TLS ⭐ For HiveMQ
+   - `07-10_petfeeder_*.ino` - Advanced features
 3. Install required libraries:
    - PubSubClient
    - ArduinoJson
-4. Upload to Nano ESP32
+4. Configure `config.h` with your settings (see Option 1 above)
+5. Upload to Nano ESP32
 
 ### Step 2: Configure via BLE
 

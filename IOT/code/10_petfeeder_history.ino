@@ -101,6 +101,7 @@
 #include <Wire.h>
 #include <RTClib.h>
 #include "certs.h"  // Certificate definitions
+#include "config.h"  // WiFi credentials and configuration
 
 // Time definitions
 #define second 1000
@@ -201,8 +202,8 @@ WebServer server(80);
 Preferences preferences;
 bool wifiConnected = false;
 bool wifiConfigured = false;
-String wifiSSID = "";
-String wifiPassword = "";
+String wifiSSID = WIFI_SSID;
+String wifiPassword = WIFI_PASSWORD;
 unsigned long lastWiFiCheck = 0;
 const unsigned long wifiCheckInterval = 30000;
 int wifiRetryCount = 0;
@@ -213,11 +214,11 @@ WiFiClientSecure secureClient;
 PubSubClient mqttClient(secureClient);
 bool mqttConnected = false;
 bool mqttConfigured = false;
-bool mqttSecure = false;
-String mqttBroker = "";
-int mqttPort = 8883;  // Default secure port
-String mqttUser = "";
-String mqttPass = "";
+bool mqttSecure = MQTT_SECURE;
+String mqttBroker = MQTT_BROKER;
+int mqttPort = MQTT_PORT;
+String mqttUser = MQTT_USER;
+String mqttPass = MQTT_PASSWORD;
 unsigned long lastMqttReconnect = 0;
 const unsigned long mqttReconnectInterval = 5000;
 unsigned long lastStatusPublish = 0;
@@ -1662,7 +1663,7 @@ void handleRoot()
     html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
     html += "setInterval(()=>{location.reload()},30000)</script>";
     html += "</head><body><div class='container'>";
-    html += "<h1>🐾 PetFeeder Control Panel</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel 🐾</h1>";
     html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
     html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";
@@ -1695,7 +1696,7 @@ void handleRoot()
     html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleStatus()
@@ -1765,7 +1766,7 @@ void handleSecurity()
     html += "<br><button class='button' onclick='location.href=\"/\"'>← Back</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleDispense()
@@ -2342,7 +2343,7 @@ void handleSchedules()
     html += "<br><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleCommands()
@@ -2377,7 +2378,7 @@ void handleCommands()
     html += "</table><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 // ===================================================================
@@ -2703,5 +2704,5 @@ void handleHistory()
     html += "<br><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }

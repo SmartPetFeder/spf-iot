@@ -2,13 +2,28 @@
 
 ## Overview
 
-IOT-009 extends the secure PetFeeder firmware (v6.0.0) with comprehensive remote command handling capabilities. This implementation adds:
+IOT-009 extends the secure PetFeeder firmware (v6.0.0) with comprehensive remote command handling capabilities. This implementation builds on the **HiveMQ Cloud** authentication system from v6.0.0 and adds:
 
-- **Schedule Management**: Create, update, and delete feeding schedules
+- **Schedule Management**: Create, update, and delete feeding schedules (up to 10)
 - **Serving Size Adjustment**: Remote control of portion sizes
 - **OTA Firmware Updates**: Over-the-air update capability
 - **Command Acknowledgments**: Confirmation and result reporting
 - **Enhanced Error Handling**: Graceful handling of malformed commands
+- **Time Macro Fix**: Renamed time constants to avoid struct conflicts
+
+## Update Notes (v7.0.0-hivemq-cloud)
+
+### Authentication
+- Uses **HiveMQ Cloud** with TLS + username/password (not mTLS)
+- Only CA certificate needed (ISRG Root X1)
+- No device certificates required
+- See [06_DEVICE_AUTH_SECURITY.md](06_DEVICE_AUTH_SECURITY.md) for setup
+
+### Code Improvements
+- Fixed compilation error: Renamed `second`/`minute`/`hour` macros to `SECOND_MS`/`MINUTE_MS`/`HOUR_MS`
+- Resolved conflict with `Schedule` struct members
+- Updated BLE UUIDs to valid hex values
+- Added `publishAuthEvent()` for detailed auth logging
 
 ## Architecture
 
@@ -110,14 +125,30 @@ Trigger immediate food dispensing with optional custom amount.
 }
 ```
 
-**Example:**
+**Example (HiveMQ Cloud):**
 ```bash
-mosquitto_pub -h broker.example.com -p 8883 \
-  --cafile root_ca.pem \
-  --cert device_cert.pem \
-  --key device_key.pem \
+# Using mosquitto_pub with username/password
+mosquitto_pub -h xxxxxx.s1.eu.hivemq.cloud -p 8883 \
+  --cafile /etc/ssl/certs/ca-certificates.crt \
+  -u "petfeeder-cindy" \
+  -P "Petfeeder1" \
   -t "petfeeder/AABBCCDDEEFF/command" \
   -m '{"action":"dispense","amount":1400,"command_id":"cmd_001"}'
+```
+
+**Example (Python with HiveMQ Cloud):**
+```python
+import paho.mqtt.publish as publish
+import json
+
+publish.single(
+    "petfeeder/AABBCCDDEEFF/command",
+    payload=json.dumps({"action":"dispense","amount":1400}),
+    hostname="xxxxxx.s1.eu.hivemq.cloud",
+    port=8883,
+    auth={"username": "petfeeder-cindy", "password": "Petfeeder1"},
+    tls={"ca_certs": None}  # Uses system CA certificates
+)
 ```
 
 ### 2. Set Schedule
@@ -168,7 +199,7 @@ Create or update a feeding schedule.
 }
 ```
 
-**Example:**
+**Example (Python with HiveMQ Cloud):**
 ```python
 import paho.mqtt.publish as publish
 import json
@@ -186,13 +217,10 @@ command = {
 publish.single(
     "petfeeder/AABBCCDDEEFF/command",
     payload=json.dumps(command),
-    hostname="broker.example.com",
+    hostname="xxxxxx.s1.eu.hivemq.cloud",
     port=8883,
-    tls={
-        "ca_certs": "root_ca.pem",
-        "certfile": "device_cert.pem",
-        "keyfile": "device_key.pem"
-    }
+    auth={"username": "petfeeder-cindy", "password": "Petfeeder1"},
+    tls={"ca_certs": None}  # Uses system CA certificates
 )
 ```
 
@@ -963,7 +991,9 @@ For command-related issues:
 
 ---
 
-**Document Version**: 1.0
-**Last Updated**: 2024-11-13
-**Firmware Version**: Based on 6.0.0-secure
+**Document Version**: 2.0
+**Last Updated**: 2024-11-16
+**Firmware Version**: 7.0.0-hivemq-cloud
 **Task**: IOT-009
+**MQTT Broker**: HiveMQ Cloud (TLS + username/password)
+**Based On**: 6.0.0-hivemq-cloud

@@ -1,22 +1,16 @@
 /*
- * PetFeeder - Arduino Nano ESP32 with MQTT Integration & Security
- *
- * Version: 6.0.0-secure
- * IOT-008: Device Authentication & Security
+ * PetFeeder - Arduino Nano ESP32 with MQTT Integration
  *
  * Hardware: Arduino Nano ESP32
  * Features:
  * - Servo-based food dispensing
  * - BLE WiFi provisioning (no hardcoded credentials!)
- * - MQTT cloud connectivity with X.509 certificate authentication
- * - mTLS (mutual TLS) for secure communication
+ * - MQTT cloud connectivity (plain, no TLS)
  * - Real-time status publishing
  * - Remote command execution via MQTT
  * - Offline message buffering
  * - Web interface for local monitoring
  * - NTP time synchronization
- * - Certificate management and rotation
- * - Authentication logging
  *
  * Pin Connections:
  * - Servo Motor: D9 (GPIO9)
@@ -29,14 +23,15 @@
  * - Publish: petfeeder/{device_id}/status
  * - Publish: petfeeder/{device_id}/feeding
  * - Publish: petfeeder/{device_id}/alert
- * - Publish: petfeeder/{device_id}/auth (NEW)
  * - Subscribe: petfeeder/{device_id}/command
  * - Subscribe: petfeeder/{device_id}/config
+ *
+ * NOTE: This version uses plain MQTT without TLS.
+ * For HiveMQ Cloud, use version 06 or later which supports TLS/mTLS.
  */
 
 #include <ESP32Servo.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
 #include <WebServer.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
@@ -46,10 +41,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
-#include "certs.h"
-
-// Firmware version
-String firmwareVersion = "6.0.0-secure";
+#include "config.h"  // WiFi credentials and configuration
 
 // Time definitions
 #define second 1000
@@ -61,9 +53,9 @@ String firmwareVersion = "6.0.0-secure";
 #define CHAR_UUID_SSID         "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define CHAR_UUID_PASSWORD     "1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e"
 #define CHAR_UUID_MQTT_BROKER  "2d71f5a1-8a4c-4c5e-9f3d-6e8b7c9d0e1f"
-#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2g"
-#define CHAR_UUID_MQTT_USER    "4f93g7c3-ac6e-6e7g-bg5f-8gad9ebe2g3h"
-#define CHAR_UUID_MQTT_PASS    "5ga4h8d4-bd7f-7f8h-ch6g-9hbe0fcf3h4i"
+#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f20"
+#define CHAR_UUID_MQTT_USER    "4f93a7c3-ac6e-6e7a-ba5f-8aad9ebe2a3b"
+#define CHAR_UUID_MQTT_PASS    "5aa4b8d4-bd7f-7f8b-cb6a-9bbe0fcf3b4c"
 #define CHAR_UUID_STATUS       "d8de624e-140f-4a22-8594-e2216b84a5f2"
 #define CHAR_UUID_CONTROL      "a3c87500-8ed3-4bdf-8a39-a01bebede295"
 
@@ -88,22 +80,22 @@ WebServer server(80);
 Preferences preferences;
 bool wifiConnected = false;
 bool wifiConfigured = false;
-String wifiSSID = "";
-String wifiPassword = "";
+String wifiSSID = WIFI_SSID;
+String wifiPassword = WIFI_PASSWORD;
 unsigned long lastWiFiCheck = 0;
 const unsigned long wifiCheckInterval = 30000;
 int wifiRetryCount = 0;
 const int maxWifiRetries = 5;
 
-// MQTT with secure client
-WiFiClientSecure espClient;
+// MQTT
+WiFiClient espClient;
 PubSubClient mqttClient(espClient);
 bool mqttConnected = false;
 bool mqttConfigured = false;
-String mqttBroker = "";
-int mqttPort = 8883;  // Default to secure MQTT port
-String mqttUser = "";
-String mqttPass = "";
+String mqttBroker = MQTT_BROKER;
+int mqttPort = MQTT_PORT;
+String mqttUser = MQTT_USER;
+String mqttPass = MQTT_PASSWORD;
 unsigned long lastMqttReconnect = 0;
 const unsigned long mqttReconnectInterval = 5000;
 unsigned long lastStatusPublish = 0;
@@ -116,14 +108,6 @@ String topicAlert = "";
 String topicCommand = "";
 String topicConfig = "";
 String topicLWT = "";
-String topicAuth = "";
-
-// Security
-unsigned long authAttempts = 0;
-unsigned long authSuccesses = 0;
-unsigned long authFailures = 0;
-unsigned long lastAuthAttempt = 0;
-bool certificatesLoaded = false;
 
 // Message queue for offline buffering
 #define MAX_QUEUE_SIZE 20
@@ -170,14 +154,12 @@ void startBLEConfigMode();
 void stopBLEConfigMode();
 void connectToWiFi();
 void checkWiFiConnection();
-void loadCertificates();
 void connectToMQTT();
 void checkMqttConnection();
 void mqttCallback(char* topic, byte* payload, unsigned int length);
 void publishStatus();
 void publishFeeding(String type, int amount);
 void publishAlert(String alertType, String message);
-void publishAuthEvent(String event, String details);
 void queueMessage(String topic, String payload);
 void processMessageQueue();
 void setupWebServer();
@@ -185,7 +167,6 @@ void handleRoot();
 void handleStatus();
 void handleDispense();
 void handleConfig();
-void handleSecurity();
 void handleNotFound();
 void dispense(int dispenseTime);
 void jerk();
@@ -336,7 +317,6 @@ class ControlCallbacks: public BLECharacteristicCallbacks {
                         // Try MQTT if configured
                         if (mqttConfigured) {
                             delay(1000);
-                            loadCertificates();
                             connectToMQTT();
                             if (mqttConnected) {
                                 if (pCharStatus) {
@@ -379,8 +359,7 @@ void setup()
     Serial.begin(115200);
     delay(100);
     Serial.println("\n\n========================================");
-    Serial.println("PetFeeder - Nano ESP32 with Security");
-    Serial.println("Firmware: " + firmwareVersion);
+    Serial.println("PetFeeder - Nano ESP32 with MQTT");
     Serial.println("========================================");
 
     // Initialize preferences
@@ -407,7 +386,6 @@ void setup()
     topicCommand = "petfeeder/" + deviceID + "/command";
     topicConfig = "petfeeder/" + deviceID + "/config";
     topicLWT = "petfeeder/" + deviceID + "/lwt";
-    topicAuth = "petfeeder/" + deviceID + "/auth";
 
     // Configure pins
     pinMode(ledPin, OUTPUT);
@@ -442,10 +420,9 @@ void setup()
             Serial.print(">>> Web: http://");
             Serial.println(WiFi.localIP());
 
-            // Load certificates and connect to MQTT if configured
+            // Connect to MQTT if configured
             if (mqttConfigured) {
                 Serial.println("\n>>> Found MQTT credentials");
-                loadCertificates();
                 connectToMQTT();
             } else {
                 Serial.println("\n>>> No MQTT config - local mode only");
@@ -565,7 +542,7 @@ void loadConfiguration()
     wifiConfigured = (wifiSSID.length() > 0);
 
     mqttBroker = preferences.getString("mqtt_broker", "");
-    mqttPort = preferences.getInt("mqtt_port", 8883);
+    mqttPort = preferences.getInt("mqtt_port", 1883);
     mqttUser = preferences.getString("mqtt_user", "");
     mqttPass = preferences.getString("mqtt_pass", "");
     mqttConfigured = (mqttBroker.length() > 0);
@@ -692,15 +669,21 @@ void startBLEConfigMode()
     // Status & Control
     pCharStatus = pService->createCharacteristic(
         CHAR_UUID_STATUS,
-        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
     pCharStatus->addDescriptor(new BLE2902());
+    pCharStatus->setCallbacks(new ControlCallbacks());  // Use same callbacks as Control
     pCharStatus->setValue("Ready");
+    Serial.println("✓ Status characteristic created (writable)");
 
     BLECharacteristic *pCharControl = pService->createCharacteristic(
-        CHAR_UUID_CONTROL, BLECharacteristic::PROPERTY_WRITE);
+        CHAR_UUID_CONTROL,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE);
     pCharControl->setCallbacks(new ControlCallbacks());
+    pCharControl->setValue("READY");
+    Serial.println("✓ Control characteristic created");
 
     pService->start();
+    Serial.println("✓ BLE service started");
 
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
     pAdvertising->addServiceUUID(SERVICE_UUID);
@@ -770,7 +753,6 @@ void checkWiFiConnection()
             wifiRetryCount = 0;
 
             if (wifiConnected && mqttConfigured) {
-                loadCertificates();
                 connectToMQTT();
             }
         }
@@ -783,34 +765,6 @@ void checkWiFiConnection()
     }
 }
 
-void loadCertificates()
-{
-    Serial.println("\n>>> Loading certificates...");
-
-    // Set certificates
-    espClient.setCACert(rootCA);
-    espClient.setCertificate(deviceCert);
-    espClient.setPrivateKey(deviceKey);
-
-    certificatesLoaded = true;
-    Serial.println("✓ Certificates loaded");
-
-    // Log certificate info
-    Serial.println("Certificate Info:");
-    Serial.print("  Issuer: ");
-    Serial.println(certInfo.issuer);
-    Serial.print("  Subject: ");
-    Serial.println(certInfo.subject);
-    Serial.print("  Valid: ");
-    Serial.print(certInfo.validFrom);
-    Serial.print(" to ");
-    Serial.println(certInfo.validTo);
-    Serial.print("  Version: ");
-    Serial.println(certInfo.version);
-
-    publishAuthEvent("cert_loaded", "Certificates loaded successfully");
-}
-
 void connectToMQTT()
 {
     if (!wifiConnected) return;
@@ -819,11 +773,6 @@ void connectToMQTT()
     Serial.print(mqttBroker);
     Serial.print(":");
     Serial.println(mqttPort);
-
-    authAttempts++;
-    lastAuthAttempt = millis();
-
-    publishAuthEvent("auth_attempt", "Attempting MQTT connection with mTLS");
 
     mqttClient.setServer(mqttBroker.c_str(), mqttPort);
     mqttClient.setCallback(mqttCallback);
@@ -856,10 +805,7 @@ void connectToMQTT()
 
     if (connected) {
         mqttConnected = true;
-        authSuccesses++;
-        Serial.println("✓ MQTT connected with mTLS");
-
-        publishAuthEvent("auth_success", "mTLS authentication successful");
+        Serial.println("✓ MQTT connected");
 
         // Subscribe to command topics
         mqttClient.subscribe(topicCommand.c_str(), 1);
@@ -868,17 +814,13 @@ void connectToMQTT()
 
         // Publish online status
         publishStatus();
-        publishAlert("info", "Device online - Secure connection");
+        publishAlert("info", "Device online");
 
         blinkLED(2, 150);
     } else {
         mqttConnected = false;
-        authFailures++;
         Serial.print("✗ MQTT failed, rc=");
         Serial.println(mqttClient.state());
-
-        String errorDetails = "MQTT connection failed - code: " + String(mqttClient.state());
-        publishAuthEvent("auth_failure", errorDetails);
     }
 }
 
@@ -969,23 +911,18 @@ void publishStatus()
     StaticJsonDocument<512> doc;
     doc["device"] = deviceID;
     doc["name"] = deviceName;
-    doc["firmware"] = firmwareVersion;
     doc["status"] = "online";
     doc["uptime"] = millis() / 1000;
     doc["timestamp"] = getISOTimeString();
     doc["wifi"]["rssi"] = WiFi.RSSI();
     doc["wifi"]["ip"] = WiFi.localIP().toString();
     doc["mqtt"]["connected"] = mqttConnected;
-    doc["mqtt"]["secure"] = certificatesLoaded;
     doc["feedings"]["total"] = totalFeedings;
     doc["feedings"]["manual"] = manualFeedings;
     doc["feedings"]["auto"] = autoFeedings;
     doc["feedings"]["last"] = (millis() - lastFeeding) / 1000;
     doc["config"]["servingTime"] = servingTime;
     doc["stats"]["mqttCommands"] = mqttCommandsReceived;
-    doc["security"]["authAttempts"] = authAttempts;
-    doc["security"]["authSuccesses"] = authSuccesses;
-    doc["security"]["authFailures"] = authFailures;
 
     String payload;
     serializeJson(doc, payload);
@@ -1042,32 +979,6 @@ void publishAlert(String alertType, String message)
     mqttClient.publish(topicAlert.c_str(), payload.c_str(), false);
 }
 
-void publishAuthEvent(String event, String details)
-{
-    if (!mqttConnected && !bleConfigMode) {
-        // Queue for later if we're not in config mode
-        queueMessage(topicAuth, event + ":" + details);
-        return;
-    }
-
-    if (!mqttConnected) return;
-
-    StaticJsonDocument<256> doc;
-    doc["device"] = deviceID;
-    doc["event"] = event;
-    doc["details"] = details;
-    doc["timestamp"] = getISOTimeString();
-    doc["certVersion"] = certInfo.version;
-    doc["authAttempts"] = authAttempts;
-    doc["authSuccesses"] = authSuccesses;
-    doc["authFailures"] = authFailures;
-
-    String payload;
-    serializeJson(doc, payload);
-
-    mqttClient.publish(topicAuth.c_str(), payload.c_str(), false);
-}
-
 void queueMessage(String topic, String payload)
 {
     if (queueCount >= MAX_QUEUE_SIZE) {
@@ -1110,7 +1021,6 @@ void setupWebServer()
     server.on("/status", handleStatus);
     server.on("/dispense", handleDispense);
     server.on("/config", handleConfig);
-    server.on("/security", handleSecurity);
     server.onNotFound(handleNotFound);
     server.begin();
 }
@@ -1119,24 +1029,22 @@ void handleRoot()
 {
     String html = "<!DOCTYPE html><html><head>";
     html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-    html += "<title>PetFeeder Control Panel</title>";
+    html += "<title>PetFeeder</title>";
     html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
     html += ".container{max-width:600px;margin:0 auto;background:white;padding:20px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.1)}";
     html += "h1{color:#2ABFCF}.status{background:#e8f5e9;padding:15px;border-radius:5px;margin:10px 0}";
     html += ".button{background:#2ABFCF;color:white;padding:15px 30px;border:none;border-radius:5px;cursor:pointer;font-size:16px;margin:5px}";
     html += ".button:hover{background:#1fa0b0}.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:20px 0}";
     html += ".stat-box{background:#f5f5f5;padding:15px;border-radius:5px;text-align:center}";
-    html += ".stat-value{font-size:24px;font-weight:bold;color:#2ABFCF}";
-    html += ".secure{color:#4CAF50;font-weight:bold}</style>";
+    html += ".stat-value{font-size:24px;font-weight:bold;color:#2ABFCF}</style>";
     html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
     html += "setInterval(()=>{location.reload()},30000)</script>";
     html += "</head><body><div class='container'>";
-    html += "<h1>🐾 PetFeeder Control Panel</h1>";
+    html += "<h1>🐾 PetFeeder</h1>";
     html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
-    html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";
     html += "<strong>WiFi:</strong> " + String(WiFi.RSSI()) + " dBm<br>";
-    html += "<strong>MQTT:</strong> " + String(mqttConnected ? "<span class='secure'>Connected (Secure)</span>" : "Disconnected") + "<br>";
+    html += "<strong>MQTT:</strong> " + String(mqttConnected ? "Connected" : "Disconnected") + "<br>";
     html += "<strong>Uptime:</strong> " + String(millis() / 1000) + "s</div>";
     html += "<div class='stats'>";
     html += "<div class='stat-box'><div class='stat-value'>" + String(totalFeedings) + "</div>Total</div>";
@@ -1146,10 +1054,9 @@ void handleRoot()
     html += "</div>";
     html += "<button class='button' onclick='dispense()'>🍽️ Feed</button>";
     html += "<button class='button' onclick='location.reload()'>🔄 Refresh</button>";
-    html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleStatus()
@@ -1157,20 +1064,15 @@ void handleStatus()
     StaticJsonDocument<512> doc;
     doc["deviceId"] = deviceID;
     doc["deviceName"] = deviceName;
-    doc["firmware"] = firmwareVersion;
     doc["uptime"] = millis() / 1000;
     doc["wifiRSSI"] = WiFi.RSSI();
     doc["mqttConnected"] = mqttConnected;
-    doc["mqttSecure"] = certificatesLoaded;
     doc["servingTime"] = servingTime;
     doc["lastFeeding"] = (millis() - lastFeeding) / 1000;
     doc["totalFeedings"] = totalFeedings;
     doc["manualFeedings"] = manualFeedings;
     doc["autoFeedings"] = autoFeedings;
     doc["time"] = getTimeString();
-    doc["authAttempts"] = authAttempts;
-    doc["authSuccesses"] = authSuccesses;
-    doc["authFailures"] = authFailures;
 
     String json;
     serializeJson(doc, json);
@@ -1199,39 +1101,6 @@ void handleConfig()
         }
     }
     server.send(400, "text/plain", "Invalid");
-}
-
-void handleSecurity()
-{
-    String html = "<!DOCTYPE html><html><head>";
-    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-    html += "<title>Security Status</title>";
-    html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
-    html += ".container{max-width:600px;margin:0 auto;background:white;padding:20px;border-radius:10px}";
-    html += "h1{color:#2ABFCF}table{width:100%;border-collapse:collapse}";
-    html += "td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}";
-    html += ".secure{color:#4CAF50}.insecure{color:#f44336}</style>";
-    html += "</head><body><div class='container'>";
-    html += "<h1>🔒 Security Status</h1>";
-    html += "<table>";
-    html += "<tr><th>Parameter</th><th>Value</th></tr>";
-    html += "<tr><td>Certificates Loaded</td><td class='" + String(certificatesLoaded ? "secure'>Yes" : "insecure'>No") + "</td></tr>";
-    html += "<tr><td>MQTT Port</td><td>" + String(mqttPort) + " " + String(mqttPort == 8883 ? "(Secure)" : "(Check port)") + "</td></tr>";
-    html += "<tr><td>Connection Status</td><td class='" + String(mqttConnected ? "secure'>Connected" : "insecure'>Disconnected") + "</td></tr>";
-    html += "<tr><td>Certificate Version</td><td>" + String(certInfo.version) + "</td></tr>";
-    html += "<tr><td>Issuer</td><td>" + String(certInfo.issuer) + "</td></tr>";
-    html += "<tr><td>Subject</td><td>" + String(certInfo.subject) + "</td></tr>";
-    html += "<tr><td>Valid From</td><td>" + String(certInfo.validFrom) + "</td></tr>";
-    html += "<tr><td>Valid To</td><td>" + String(certInfo.validTo) + "</td></tr>";
-    html += "<tr><td>Auth Attempts</td><td>" + String(authAttempts) + "</td></tr>";
-    html += "<tr><td>Auth Successes</td><td class='secure'>" + String(authSuccesses) + "</td></tr>";
-    html += "<tr><td>Auth Failures</td><td class='insecure'>" + String(authFailures) + "</td></tr>";
-    html += "<tr><td>Last Auth Attempt</td><td>" + String((millis() - lastAuthAttempt) / 1000) + "s ago</td></tr>";
-    html += "</table>";
-    html += "<br><button class='button' onclick='location.href=\"/\"' style='background:#2ABFCF;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer'>← Back</button>";
-    html += "</div></body></html>";
-
-    server.send(200, "text/html", html);
 }
 
 void handleNotFound()

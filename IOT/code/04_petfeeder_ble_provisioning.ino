@@ -40,6 +40,7 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
+#include "config.h"  // WiFi credentials and configuration
 
 // Time definitions
 #define second 1000
@@ -76,8 +77,8 @@ WebServer server(80);
 Preferences preferences;
 bool wifiConnected = false;
 bool wifiConfigured = false;
-String wifiSSID = "";
-String wifiPassword = "";
+String wifiSSID = WIFI_SSID;
+String wifiPassword = WIFI_PASSWORD;
 unsigned long lastWiFiCheck = 0;
 const unsigned long wifiCheckInterval = 30000;
 int wifiRetryCount = 0;
@@ -637,7 +638,7 @@ void handleRoot()
     html += "</script>";
     html += "</head><body>";
     html += "<div class='container'>";
-    html += "<h1>🐾 PetFeeder Control</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel 🐾</h1>";
     html += "<div class='status'>";
     html += "<strong>Device:</strong> " + deviceName + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";
@@ -655,7 +656,7 @@ void handleRoot()
     html += "<button class='button' onclick='location.reload()'>🔄 Refresh</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleStatus()

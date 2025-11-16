@@ -1,24 +1,25 @@
 /*
- * PetFeeder - Arduino Nano ESP32 with Multi-Day Scheduling (IOT-011)
+ * PetFeeder - Arduino Nano ESP32 with Remote Commands (IOT-009)
  *
- * Hardware: Arduino Nano ESP32 + DS3231 RTC (optional)
+ * Version: 7.0.0-hivemq-cloud
+ * IOT-009: Remote Commands & Scheduling
+ *
+ * Hardware: Arduino Nano ESP32
  * Features:
  * - Servo-based food dispensing
  * - BLE WiFi provisioning (no hardcoded credentials!)
- * - Secure MQTT with TLS/mTLS
- * - X.509 certificate-based authentication
- * - Certificate storage in secure flash
- * - Certificate rotation support
+ * - MQTT cloud connectivity with X.509 certificate authentication
+ * - TLS (HiveMQ Cloud) for secure communication
+ * - Username/password authentication (not mTLS)
  * - Authentication logging
  * - Real-time status publishing
  * - Remote command execution via MQTT
  * - Offline message buffering
  * - Web interface for local monitoring
- * - Hybrid timekeeping: NTP + DS3231 RTC + ESP32 RTC
- * - Day-of-week specific schedules (up to 10 schedules)
+ * - NTP time synchronization
+ * - Schedule management (up to 10 schedules)
  * - OTA firmware updates
  * - Command acknowledgment system
- * - Accurate RTC with battery backup
  *
  * Pin Connections:
  * - Servo Motor: D9 (GPIO9)
@@ -26,7 +27,6 @@
  * - Plus Button: D7 (GPIO7) - Hold 5s for factory reset
  * - Minus Button: D6 (GPIO6)
  * - Status LED: D13 (built-in)
- * - DS3231 RTC: SDA (GPIO11/A4), SCL (GPIO12/A5)
  *
  * MQTT Topics:
  * - Publish: petfeeder/{device_id}/status
@@ -41,10 +41,10 @@
  *
  * Security Features (IOT-008):
  * - Unique device ID generation from MAC address
- * - X.509 certificate-based authentication
- * - Mutual TLS (mTLS) with MQTT broker
- * - Secure certificate storage in NVS flash
- * - Certificate rotation mechanism
+ * - TLS with CA certificate for server verification
+ * - Username/password authentication (HiveMQ Cloud)
+ * - Secure credentials storage in NVS flash
+ * - Certificate version tracking
  * - Authentication attempt logging
  * - Encrypted credentials storage
  *
@@ -56,20 +56,6 @@
  * - adjust_serving: Modify serving size
  * - firmware_update: OTA updates
  * - reboot: Restart device
- *
- * RTC Timekeeping (IOT-010):
- * - DS3231 RTC module support (I2C)
- * - NTP synchronization with fallback
- * - RTC-to-NTP time sync on WiFi connection
- * - Battery-backed time during power loss
- * - Timezone configuration support
- *
- * Multi-Day Scheduling (IOT-011):
- * - Day-of-week specific schedules (Mon-Sun)
- * - Different schedules for weekdays vs weekends
- * - Bitmask-based day selection for efficient storage
- * - Schedule validation based on current day
- * - Enhanced web interface showing active days
  */
 
 #include <ESP32Servo.h>
@@ -86,23 +72,22 @@
 #include <BLE2902.h>
 #include <ArduinoOTA.h>
 #include <HTTPUpdate.h>
-#include <Wire.h>
-#include <RTClib.h>
 #include "certs.h"  // Certificate definitions
+#include "config.h"  // WiFi credentials and configuration
 
-// Time definitions
-#define second 1000
-#define minute 60000
-#define hour 3600000
+// Time definitions (in milliseconds)
+#define SECOND_MS 1000
+#define MINUTE_MS 60000
+#define HOUR_MS 3600000
 
 // BLE UUIDs
 #define SERVICE_UUID           "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHAR_UUID_SSID         "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define CHAR_UUID_PASSWORD     "1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e"
 #define CHAR_UUID_MQTT_BROKER  "2d71f5a1-8a4c-4c5e-9f3d-6e8b7c9d0e1f"
-#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2g"
-#define CHAR_UUID_MQTT_USER    "4f93g7c3-ac6e-6e7g-bg5f-8gad9ebe2g3h"
-#define CHAR_UUID_MQTT_PASS    "5ga4h8d4-bd7f-7f8h-ch6g-9hbe0fcf3h4i"
+#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f20"
+#define CHAR_UUID_MQTT_USER    "4f93a7c3-ac6e-6e7a-ba5f-8aad9ebe2a3b"
+#define CHAR_UUID_MQTT_PASS    "5aa4b8d4-bd7f-7f8b-cb6a-9bbe0fcf3b4c"
 #define CHAR_UUID_STATUS       "d8de624e-140f-4a22-8594-e2216b84a5f2"
 #define CHAR_UUID_CONTROL      "a3c87500-8ed3-4bdf-8a39-a01bebede295"
 
@@ -122,27 +107,13 @@ int servingDelta = 150;
 int jerkPeriod = 700;
 unsigned long lastFeeding = 0;
 
-// Schedule management (IOT-009, IOT-011)
+// Schedule management (IOT-009)
 #define MAX_SCHEDULES 10
-
-// Day-of-week bitmask (IOT-011)
-#define DAY_SUNDAY    0b00000001  // Bit 0
-#define DAY_MONDAY    0b00000010  // Bit 1
-#define DAY_TUESDAY   0b00000100  // Bit 2
-#define DAY_WEDNESDAY 0b00001000  // Bit 3
-#define DAY_THURSDAY  0b00010000  // Bit 4
-#define DAY_FRIDAY    0b00100000  // Bit 5
-#define DAY_SATURDAY  0b01000000  // Bit 6
-#define DAY_EVERYDAY  0b01111111  // All days
-#define DAY_WEEKDAYS  0b00111110  // Mon-Fri
-#define DAY_WEEKENDS  0b01000001  // Sat-Sun
-
 struct Schedule {
     bool enabled;
     int hour;
     int minute;
     int amount;
-    uint8_t days;  // Bitmask for days (IOT-011)
     String description;
 };
 Schedule schedules[MAX_SCHEDULES];
@@ -175,8 +146,8 @@ WebServer server(80);
 Preferences preferences;
 bool wifiConnected = false;
 bool wifiConfigured = false;
-String wifiSSID = "";
-String wifiPassword = "";
+String wifiSSID = WIFI_SSID;
+String wifiPassword = WIFI_PASSWORD;
 unsigned long lastWiFiCheck = 0;
 const unsigned long wifiCheckInterval = 30000;
 int wifiRetryCount = 0;
@@ -187,11 +158,11 @@ WiFiClientSecure secureClient;
 PubSubClient mqttClient(secureClient);
 bool mqttConnected = false;
 bool mqttConfigured = false;
-bool mqttSecure = false;
-String mqttBroker = "";
-int mqttPort = 8883;  // Default secure port
-String mqttUser = "";
-String mqttPass = "";
+bool mqttSecure = MQTT_SECURE;
+String mqttBroker = MQTT_BROKER;
+int mqttPort = MQTT_PORT;
+String mqttUser = MQTT_USER;
+String mqttPass = MQTT_PASSWORD;
 unsigned long lastMqttReconnect = 0;
 const unsigned long mqttReconnectInterval = 5000;
 unsigned long lastStatusPublish = 0;
@@ -214,7 +185,7 @@ bool certificatesLoaded = false;
 String currentCertVersion = "";
 unsigned long certExpiryWarningDays = 30;
 unsigned long lastCertCheck = 0;
-const unsigned long certCheckInterval = 24 * hour;
+const unsigned long certCheckInterval = 24 * HOUR_MS;
 
 // Authentication logging
 struct AuthLog {
@@ -228,6 +199,7 @@ int authLogIndex = 0;
 unsigned long authAttempts = 0;
 unsigned long authSuccesses = 0;
 unsigned long authFailures = 0;
+unsigned long lastAuthAttempt = 0;
 
 // Message queue for offline buffering
 #define MAX_QUEUE_SIZE 20
@@ -247,7 +219,7 @@ BLECharacteristic* pCharStatus = NULL;
 bool deviceConnected = false;
 bool bleConfigMode = false;
 unsigned long bleConfigStartTime = 0;
-const unsigned long bleConfigTimeout = 5 * minute;
+const unsigned long bleConfigTimeout = 5 * MINUTE_MS;
 
 // NTP
 const char* ntpServer = "pool.ntp.org";
@@ -264,24 +236,12 @@ unsigned long mqttCommandsReceived = 0;
 // Device info
 String deviceID = "";
 String deviceName = "";
-String firmwareVersion = "9.0.0-multiday";
-
-// RTC Configuration
-RTC_DS3231 rtc;
-bool rtcAvailable = false;
-bool ntpSynced = false;
-unsigned long lastRTCSync = 0;
-const unsigned long rtcSyncInterval = 3600000;  // Sync every hour
-String timeSource = "none";  // "ntp", "rtc", "esp32", or "none"
-
-// Timezone configuration (PST/PDT - adjust as needed)
-const long gmtOffset_sec = -28800;      // PST = UTC-8 hours
-const int daylightOffset_sec = 3600;    // +1 hour for daylight saving
+const String firmwareVersion = "7.0.0-hivemq-cloud";
 
 // Function prototypes
 void loadConfiguration();
 void saveWiFiCredentials(String ssid, String password);
-void saveMqttCredentials(String broker, int port, String user, String pass, bool secure);
+void saveMqttCredentials(String broker, int port, String user, String pass);
 void clearConfiguration();
 void checkFactoryReset();
 void startBLEConfigMode();
@@ -295,6 +255,7 @@ void checkCertificateExpiry();
 void rotateCertificates(String newRootCA, String newDeviceCert, String newDeviceKey);
 void logAuthAttempt(String result, String details);
 void publishAuthLog(String result, String details);
+void publishAuthEvent(String event, String details);
 void connectToMQTT();
 void checkMqttConnection();
 void mqttCallback(char* topic, byte* payload, unsigned int length);
@@ -303,23 +264,14 @@ void sendCommandResult(String commandId, String status, JsonDocument& data);
 void logCommand(String command, String status, String message, String commandId);
 void loadSchedules();
 void saveSchedules();
-void addSchedule(int hour, int minute, int amount, uint8_t days, String description);
-void updateSchedule(int index, int hour, int minute, int amount, uint8_t days, String description);
+void addSchedule(int hour, int minute, int amount, String description);
+void updateSchedule(int index, int hour, int minute, int amount, String description);
 void deleteSchedule(int index);
 void checkSchedules();
 void executeScheduledFeeding(int scheduleIndex);
 void adjustServing(int delta);
-uint8_t dayArrayToBitmask(JsonArray daysArray);
-String bitmaskToDayString(uint8_t dayMask);
-bool isDayActive(uint8_t dayMask, int dayOfWeek);
 void startOTAUpdate(String url);
 void setupOTA();
-void initializeRTC();
-void syncTimeFromNTP();
-void syncTimeFromRTC();
-void syncRTCFromNTP();
-void updateTimeSource();
-String getTimeSourceString();
 void publishStatus();
 void publishFeeding(String type, int amount);
 void publishAlert(String alertType, String message);
@@ -471,8 +423,7 @@ class ControlCallbacks: public BLECharacteristicCallbacks {
 
                     // Save MQTT config if provided
                     if (mqttBroker.length() > 0) {
-                        bool secure = (mqttPort == 8883 || mqttPort == 8884);
-                        saveMqttCredentials(mqttBroker, mqttPort, mqttUser, mqttPass, secure);
+                        saveMqttCredentials(mqttBroker, mqttPort, mqttUser, mqttPass);
                     }
 
                     connectToWiFi();
@@ -487,6 +438,7 @@ class ControlCallbacks: public BLECharacteristicCallbacks {
                         // Try MQTT if configured
                         if (mqttConfigured) {
                             delay(1000);
+                            loadCertificates();
                             setupSecureClient();
                             connectToMQTT();
                             if (mqttConnected) {
@@ -529,9 +481,9 @@ class ControlCallbacks: public BLECharacteristicCallbacks {
 void setup()
 {
     Serial.begin(115200);
-    delay(100);
+    delay(5000);
     Serial.println("\n\n========================================");
-    Serial.println("PetFeeder - Secure MQTT with mTLS");
+    Serial.println("PetFeeder - Nano ESP32 with Security");
     Serial.println("Firmware: " + firmwareVersion);
     Serial.println("========================================");
 
@@ -588,50 +540,24 @@ void setup()
     // Load schedules
     loadSchedules();
 
-    // Initialize RTC
-    initializeRTC();
-
-    // Load and validate certificates
-    Serial.println("\n>>> Loading certificates...");
-    if (loadCertificates()) {
-        Serial.println("✓ Certificates loaded");
-        if (validateCertificates()) {
-            Serial.println("✓ Certificates validated");
-        } else {
-            Serial.println("⚠ Certificate validation warnings");
-        }
-    } else {
-        Serial.println("⚠ No certificates loaded (non-secure mode)");
-    }
-
     if (wifiConfigured) {
         Serial.println("\n>>> Found WiFi credentials");
         connectToWiFi();
 
         if (wifiConnected) {
-            // Sync time from NTP
             configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
             delay(2000);
-            syncTimeFromNTP();
-
-            // If RTC available, sync RTC from NTP
-            if (rtcAvailable) {
-                syncRTCFromNTP();
-            }
-
-            updateTimeSource();
             setupWebServer();
             setupOTA();
 
             Serial.print(">>> Web: http://");
             Serial.println(WiFi.localIP());
 
-            // Setup secure client
-            setupSecureClient();
-
-            // Connect to MQTT if configured
+            // Load certificates and connect to MQTT if configured
             if (mqttConfigured) {
                 Serial.println("\n>>> Found MQTT credentials");
+                loadCertificates();
+                setupSecureClient();
                 connectToMQTT();
             } else {
                 Serial.println("\n>>> No MQTT config - local mode only");
@@ -655,8 +581,6 @@ void setup()
     Serial.println(" ms");
     Serial.print("Schedules: ");
     Serial.println(scheduleCount);
-    Serial.print("Security: ");
-    Serial.println(mqttSecure ? "TLS/mTLS Enabled" : "Disabled");
     Serial.println("========================================\n");
 }
 
@@ -700,12 +624,6 @@ void loop()
         if (millis() - lastScheduleCheck > scheduleCheckInterval) {
             checkSchedules();
             lastScheduleCheck = millis();
-        }
-
-        // RTC sync check
-        if (rtcAvailable && ntpSynced && (millis() - lastRTCSync > rtcSyncInterval)) {
-            syncRTCFromNTP();
-            lastRTCSync = millis();
         }
 
         // MQTT handling
@@ -755,7 +673,7 @@ void loop()
     }
 
     // Auto-dispense (only if no schedules)
-    if (scheduleCount == 0 && millis() - lastFeeding > 12 * hour) {
+    if (scheduleCount == 0 && millis() - lastFeeding > 12 * HOUR_MS) {
         Serial.println("\n*** Auto-dispense ***");
         digitalWrite(ledPin, HIGH);
         dispense(servingTime);
@@ -769,19 +687,36 @@ void loop()
 
 void loadConfiguration()
 {
-    wifiSSID = preferences.getString("ssid", "");
-    wifiPassword = preferences.getString("password", "");
-    wifiConfigured = (wifiSSID.length() > 0);
+    // Load WiFi from preferences first, then fall back to config.h
+    String storedSSID = preferences.getString("ssid", "");
+    String storedPassword = preferences.getString("password", "");
 
-    mqttBroker = preferences.getString("mqtt_broker", "");
-    mqttPort = preferences.getInt("mqtt_port", 8883);
-    mqttUser = preferences.getString("mqtt_user", "");
-    mqttPass = preferences.getString("mqtt_pass", "");
-    mqttSecure = preferences.getBool("mqtt_secure", true);
-    mqttConfigured = (mqttBroker.length() > 0);
+    if (storedSSID.length() > 0) {
+        wifiSSID = storedSSID;
+        wifiPassword = storedPassword;
+        wifiConfigured = true;
+        Serial.println("WiFi loaded from preferences");
+    } else if (String(WIFI_SSID).length() > 0) {
+        // Use config.h values
+        wifiConfigured = true;
+        Serial.println("WiFi loaded from config.h");
+    }
 
-    currentCertVersion = preferences.getString("cert_version", "1.0");
-    servingTime = preferences.getInt("serving_time", 1400);
+    // Load MQTT from preferences first, then fall back to config.h
+    String storedBroker = preferences.getString("mqtt_broker", "");
+
+    if (storedBroker.length() > 0) {
+        mqttBroker = storedBroker;
+        mqttPort = preferences.getInt("mqtt_port", 8883);
+        mqttUser = preferences.getString("mqtt_user", "");
+        mqttPass = preferences.getString("mqtt_pass", "");
+        mqttConfigured = true;
+        Serial.println("MQTT loaded from preferences");
+    } else if (String(MQTT_BROKER).length() > 0) {
+        // Use config.h values (already initialized at startup)
+        mqttConfigured = true;
+        Serial.println("MQTT loaded from config.h");
+    }
 
     if (wifiConfigured) {
         Serial.print("WiFi SSID: ");
@@ -792,8 +727,6 @@ void loadConfiguration()
         Serial.print(mqttBroker);
         Serial.print(":");
         Serial.println(mqttPort);
-        Serial.print("Security: ");
-        Serial.println(mqttSecure ? "Enabled" : "Disabled");
     }
 }
 
@@ -806,19 +739,14 @@ void saveWiFiCredentials(String ssid, String password)
     logAuthAttempt("WIFI_CONFIG", "Credentials saved");
 }
 
-void saveMqttCredentials(String broker, int port, String user, String pass, bool secure)
+void saveMqttCredentials(String broker, int port, String user, String pass)
 {
     preferences.putString("mqtt_broker", broker);
     preferences.putInt("mqtt_port", port);
     preferences.putString("mqtt_user", user);
     preferences.putString("mqtt_pass", pass);
-    preferences.putBool("mqtt_secure", secure);
-    mqttSecure = secure;
     mqttConfigured = true;
     Serial.println("✓ MQTT credentials saved");
-    Serial.print("✓ Security mode: ");
-    Serial.println(secure ? "TLS/mTLS" : "Plain");
-    logAuthAttempt("MQTT_CONFIG", secure ? "Secure mode" : "Plain mode");
 }
 
 void clearConfiguration()
@@ -873,12 +801,16 @@ void setupSecureClient()
     Serial.println(">>> Setting up secure client");
 
     if (certificatesLoaded) {
-        // Load certificates into WiFiClientSecure
+        // HiveMQ Cloud uses TLS with username/password authentication
+        // We only need the CA certificate for server verification (not mTLS)
         secureClient.setCACert(rootCA);
-        secureClient.setCertificate(deviceCert);
-        secureClient.setPrivateKey(deviceKey);
-        Serial.println("✓ Certificates loaded into secure client");
-        logAuthAttempt("CERT_LOAD", "Certificates configured for mTLS");
+
+        // Note: Device certificate and private key are NOT needed for HiveMQ Cloud
+        // HiveMQ Cloud uses username/password authentication, not client certificates
+
+        Serial.println("✓ CA Certificate configured (server verification only)");
+        Serial.println("✓ Using username/password authentication for HiveMQ Cloud");
+        logAuthAttempt("CERT_LOAD", "CA certificate configured for HiveMQ Cloud TLS");
     } else {
         // Insecure mode - skip certificate validation (not recommended for production)
         Serial.println("⚠ WARNING: Running in insecure mode!");
@@ -890,15 +822,19 @@ void setupSecureClient()
 
 bool loadCertificates()
 {
-    // Check if certificates are defined in certs.h
-    // In a real implementation, you might load from SPIFFS or Preferences
-    if (strlen(rootCA) > 50 && strlen(deviceCert) > 50 && strlen(deviceKey) > 50) {
+    Serial.println("\n>>> Loading certificates...");
+
+    // HiveMQ Cloud uses TLS with username/password authentication
+    // We only need the CA certificate for server verification (not mTLS)
+
+    // Check if CA certificate is defined in certs.h
+    if (strlen(rootCA) > 50) {
         // Basic check - not "REPLACE_WITH"
-        if (strstr(rootCA, "REPLACE_WITH") == NULL &&
-            strstr(deviceCert, "REPLACE_WITH") == NULL &&
-            strstr(deviceKey, "REPLACE_WITH") == NULL) {
+        if (strstr(rootCA, "REPLACE_WITH") == NULL) {
             certificatesLoaded = true;
             currentCertVersion = String(certInfo.version);
+            Serial.println("✓ CA Certificate loaded (server verification only)");
+            Serial.println("✓ Using username/password authentication for HiveMQ Cloud");
             return true;
         }
     }
@@ -1021,6 +957,32 @@ void publishAuthLog(String result, String details)
     doc["total_attempts"] = authAttempts;
     doc["successes"] = authSuccesses;
     doc["failures"] = authFailures;
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicAuth.c_str(), payload.c_str(), false);
+}
+
+void publishAuthEvent(String event, String details)
+{
+    if (!mqttConnected && !bleConfigMode) {
+        // Queue for later if we're not in config mode
+        queueMessage(topicAuth, event + ":" + details);
+        return;
+    }
+
+    if (!mqttConnected) return;
+
+    StaticJsonDocument<256> doc;
+    doc["device"] = deviceID;
+    doc["event"] = event;
+    doc["details"] = details;
+    doc["timestamp"] = getISOTimeString();
+    doc["certVersion"] = certInfo.version;
+    doc["authAttempts"] = authAttempts;
+    doc["authSuccesses"] = authSuccesses;
+    doc["authFailures"] = authFailures;
 
     String payload;
     serializeJson(doc, payload);
@@ -1166,6 +1128,7 @@ void checkWiFiConnection()
             wifiRetryCount = 0;
 
             if (wifiConnected && mqttConfigured) {
+                loadCertificates();
                 setupSecureClient();
                 connectToMQTT();
             }
@@ -1188,10 +1151,11 @@ void connectToMQTT()
     Serial.print(mqttBroker);
     Serial.print(":");
     Serial.println(mqttPort);
-    Serial.print("Security: ");
-    Serial.println(mqttSecure ? "TLS/mTLS" : "Plain");
 
-    logAuthAttempt("MQTT_CONNECTING", mqttBroker + ":" + String(mqttPort));
+    authAttempts++;
+    lastAuthAttempt = millis();
+
+    publishAuthEvent("auth_attempt", "Attempting MQTT connection with TLS (username/password)");
 
     mqttClient.setServer(mqttBroker.c_str(), mqttPort);
     mqttClient.setCallback(mqttCallback);
@@ -1224,8 +1188,10 @@ void connectToMQTT()
 
     if (connected) {
         mqttConnected = true;
-        Serial.println("✓ MQTT connected");
-        logAuthAttempt("MQTT_SUCCESS", mqttSecure ? "Secure connection" : "Plain connection");
+        authSuccesses++;
+        Serial.println("✓ MQTT connected with TLS (username/password)");
+
+        publishAuthEvent("auth_success", "TLS authentication successful (HiveMQ Cloud)");
 
         // Subscribe to command topics
         mqttClient.subscribe(topicCommand.c_str(), 1);
@@ -1235,26 +1201,17 @@ void connectToMQTT()
 
         // Publish online status
         publishStatus();
-        publishAlert("info", "Device online");
-        publishAuthLog("MQTT_ONLINE", "All systems operational");
+        publishAlert("info", "Device online - Secure connection");
 
         blinkLED(2, 150);
     } else {
         mqttConnected = false;
-        int errorCode = mqttClient.state();
+        authFailures++;
         Serial.print("✗ MQTT failed, rc=");
-        Serial.println(errorCode);
+        Serial.println(mqttClient.state());
 
-        String errorMsg = "Error code: " + String(errorCode);
-        if (errorCode == -2) errorMsg += " (Network)";
-        else if (errorCode == -1) errorMsg += " (Protocol)";
-        else if (errorCode == 1) errorMsg += " (Protocol version)";
-        else if (errorCode == 2) errorMsg += " (Client ID rejected)";
-        else if (errorCode == 3) errorMsg += " (Server unavailable)";
-        else if (errorCode == 4) errorMsg += " (Bad credentials)";
-        else if (errorCode == 5) errorMsg += " (Not authorized)";
-
-        logAuthAttempt("MQTT_FAILED", errorMsg);
+        String errorDetails = "MQTT connection failed - code: " + String(mqttClient.state());
+        publishAuthEvent("auth_failure", errorDetails);
     }
 }
 
@@ -1334,15 +1291,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 int amount = sched["amount"] | servingTime;
                 String desc = sched["description"] | "";
 
-                // Parse days (IOT-011)
-                uint8_t days = DAY_EVERYDAY;  // Default to all days
-                if (sched.containsKey("days")) {
-                    JsonArray daysArray = sched["days"];
-                    days = dayArrayToBitmask(daysArray);
-                }
-
                 if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-                    addSchedule(hour, minute, amount, days, desc);
+                    addSchedule(hour, minute, amount, desc);
                     added++;
                 }
             }
@@ -1600,12 +1550,10 @@ void handleRoot()
     html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
     html += "setInterval(()=>{location.reload()},30000)</script>";
     html += "</head><body><div class='container'>";
-    html += "<h1>🐾 PetFeeder Control Panel</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel 🐾</h1>";
     html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
     html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";
-    html += "<strong>Time Source:</strong> " + getTimeSourceString() + "<br>";
-    html += "<strong>RTC Module:</strong> " + String(rtcAvailable ? "Connected" : "Not detected") + "<br>";
     html += "<strong>WiFi:</strong> " + String(WiFi.RSSI()) + " dBm<br>";
     html += "<strong>MQTT:</strong> " + String(mqttConnected ? "Connected" : "Disconnected") + "<br>";
     html += "<strong>Uptime:</strong> " + String(millis() / 1000) + "s</div>";
@@ -1632,7 +1580,7 @@ void handleRoot()
     html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleStatus()
@@ -1655,12 +1603,7 @@ void handleStatus()
     doc["totalFeedings"] = totalFeedings;
     doc["manualFeedings"] = manualFeedings;
     doc["autoFeedings"] = autoFeedings;
-    doc["scheduledFeedings"] = scheduledFeedings;
-    doc["scheduleCount"] = scheduleCount;
     doc["time"] = getTimeString();
-    doc["rtcAvailable"] = rtcAvailable;
-    doc["ntpSynced"] = ntpSynced;
-    doc["timeSource"] = getTimeSourceString();
 
     String json;
     serializeJson(doc, json);
@@ -1702,7 +1645,7 @@ void handleSecurity()
     html += "<br><button class='button' onclick='location.href=\"/\"'>← Back</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleDispense()
@@ -1843,7 +1786,6 @@ void loadSchedules()
         schedules[i].hour = preferences.getInt((prefix + "h").c_str(), 0);
         schedules[i].minute = preferences.getInt((prefix + "m").c_str(), 0);
         schedules[i].amount = preferences.getInt((prefix + "a").c_str(), servingTime);
-        schedules[i].days = preferences.getUChar((prefix + "dy").c_str(), DAY_EVERYDAY);  // IOT-011
         schedules[i].description = preferences.getString((prefix + "d").c_str(), "");
 
         if (schedules[i].enabled) {
@@ -1857,8 +1799,6 @@ void loadSchedules()
             Serial.print(" - ");
             Serial.print(schedules[i].amount);
             Serial.print("ms - ");
-            Serial.print(bitmaskToDayString(schedules[i].days));
-            Serial.print(" - ");
             Serial.println(schedules[i].description);
         }
     }
@@ -1874,7 +1814,6 @@ void saveSchedules()
         preferences.putInt((prefix + "h").c_str(), schedules[i].hour);
         preferences.putInt((prefix + "m").c_str(), schedules[i].minute);
         preferences.putInt((prefix + "a").c_str(), schedules[i].amount);
-        preferences.putUChar((prefix + "dy").c_str(), schedules[i].days);  // IOT-011
         preferences.putString((prefix + "d").c_str(), schedules[i].description);
     }
 
@@ -1883,7 +1822,7 @@ void saveSchedules()
     Serial.println(" schedules");
 }
 
-void addSchedule(int hour, int minute, int amount, uint8_t days, String description)
+void addSchedule(int hour, int minute, int amount, String description)
 {
     if (scheduleCount >= MAX_SCHEDULES) {
         Serial.println("✗ Schedule limit reached");
@@ -1894,7 +1833,6 @@ void addSchedule(int hour, int minute, int amount, uint8_t days, String descript
     schedules[scheduleCount].hour = hour;
     schedules[scheduleCount].minute = minute;
     schedules[scheduleCount].amount = amount;
-    schedules[scheduleCount].days = days;  // IOT-011
     schedules[scheduleCount].description = description;
     scheduleCount++;
 
@@ -1904,12 +1842,10 @@ void addSchedule(int hour, int minute, int amount, uint8_t days, String descript
     Serial.print(hour);
     Serial.print(":");
     if (minute < 10) Serial.print("0");
-    Serial.print(minute);
-    Serial.print(" - ");
-    Serial.println(bitmaskToDayString(days));
+    Serial.println(minute);
 }
 
-void updateSchedule(int index, int hour, int minute, int amount, uint8_t days, String description)
+void updateSchedule(int index, int hour, int minute, int amount, String description)
 {
     if (index < 0 || index >= scheduleCount) {
         Serial.println("✗ Invalid schedule index");
@@ -1919,7 +1855,6 @@ void updateSchedule(int index, int hour, int minute, int amount, uint8_t days, S
     schedules[index].hour = hour;
     schedules[index].minute = minute;
     schedules[index].amount = amount;
-    schedules[index].days = days;  // IOT-011
     schedules[index].description = description;
 
     saveSchedules();
@@ -1958,13 +1893,11 @@ void checkSchedules()
 
     int currentHour = timeinfo.tm_hour;
     int currentMinute = timeinfo.tm_min;
-    int currentDay = timeinfo.tm_wday;  // 0=Sunday, 6=Saturday (IOT-011)
 
     for (int i = 0; i < scheduleCount; i++) {
         if (schedules[i].enabled &&
             schedules[i].hour == currentHour &&
-            schedules[i].minute == currentMinute &&
-            isDayActive(schedules[i].days, currentDay)) {  // Check day (IOT-011)
+            schedules[i].minute == currentMinute) {
 
             // Check if already fed this minute
             static int lastFedMinute = -1;
@@ -2030,8 +1963,6 @@ void publishSchedules()
         sched["hour"] = schedules[i].hour;
         sched["minute"] = schedules[i].minute;
         sched["amount"] = schedules[i].amount;
-        sched["days_mask"] = schedules[i].days;  // IOT-011
-        sched["days_string"] = bitmaskToDayString(schedules[i].days);  // IOT-011
         sched["description"] = schedules[i].description;
     }
 
@@ -2040,61 +1971,6 @@ void publishSchedules()
 
     mqttClient.publish(topicCommandResult.c_str(), payload.c_str(), false);
     Serial.println("✓ Schedules published");
-}
-
-// ===================================================================
-// DAY-OF-WEEK HELPER FUNCTIONS (IOT-011)
-// ===================================================================
-
-uint8_t dayArrayToBitmask(JsonArray daysArray)
-{
-    // Convert JSON array of day numbers to bitmask
-    // Input: [0,1,2,3,4] = Sun,Mon,Tue,Wed,Thu
-    // Output: 0b00011111
-    uint8_t mask = 0;
-
-    for (JsonVariant day : daysArray) {
-        int dayNum = day.as<int>();
-        if (dayNum >= 0 && dayNum <= 6) {
-            mask |= (1 << dayNum);
-        }
-    }
-
-    // If no days specified, default to everyday
-    if (mask == 0) {
-        mask = DAY_EVERYDAY;
-    }
-
-    return mask;
-}
-
-String bitmaskToDayString(uint8_t dayMask)
-{
-    // Convert bitmask to human-readable string
-    // Check for common patterns first
-    if (dayMask == DAY_EVERYDAY) return "Everyday";
-    if (dayMask == DAY_WEEKDAYS) return "Weekdays";
-    if (dayMask == DAY_WEEKENDS) return "Weekends";
-
-    // Build custom day string
-    String days = "";
-    const char* dayNames[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-
-    for (int i = 0; i < 7; i++) {
-        if (dayMask & (1 << i)) {
-            if (days.length() > 0) days += ",";
-            days += dayNames[i];
-        }
-    }
-
-    return days.length() > 0 ? days : "None";
-}
-
-bool isDayActive(uint8_t dayMask, int dayOfWeek)
-{
-    // Check if specific day (0=Sun, 6=Sat) is active in mask
-    if (dayOfWeek < 0 || dayOfWeek > 6) return false;
-    return (dayMask & (1 << dayOfWeek)) != 0;
 }
 
 // ===================================================================
@@ -2261,13 +2137,12 @@ void handleSchedules()
     html += "<h1>📅 Feeding Schedules</h1>";
 
     if (scheduleCount > 0) {
-        html += "<table><tr><th>#</th><th>Time</th><th>Days</th><th>Amount</th><th>Description</th></tr>";
+        html += "<table><tr><th>#</th><th>Time</th><th>Amount</th><th>Description</th></tr>";
         for (int i = 0; i < scheduleCount; i++) {
             html += "<tr><td>" + String(i) + "</td>";
             html += "<td>" + String(schedules[i].hour) + ":";
             if (schedules[i].minute < 10) html += "0";
             html += String(schedules[i].minute) + "</td>";
-            html += "<td>" + bitmaskToDayString(schedules[i].days) + "</td>";  // IOT-011
             html += "<td>" + String(schedules[i].amount) + "ms</td>";
             html += "<td>" + schedules[i].description + "</td></tr>";
         }
@@ -2279,7 +2154,7 @@ void handleSchedules()
     html += "<br><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleCommands()
@@ -2314,152 +2189,5 @@ void handleCommands()
     html += "</table><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
-}
-
-// ===================================================================
-// RTC TIMEKEEPING FUNCTIONS
-// ===================================================================
-
-void initializeRTC()
-{
-    Serial.println("\n>>> Initializing RTC...");
-
-    // Initialize I2C
-    Wire.begin();
-
-    // Check if DS3231 is available
-    if (rtc.begin()) {
-        rtcAvailable = true;
-        Serial.println("✓ DS3231 RTC detected");
-
-        // Check if RTC has valid time
-        if (rtc.lostPower()) {
-            Serial.println("⚠ RTC lost power - time needs to be set");
-            rtcAvailable = false;  // Mark as unavailable until synced
-        } else {
-            DateTime now = rtc.now();
-            Serial.print("✓ RTC time: ");
-            Serial.print(now.year());
-            Serial.print("/");
-            Serial.print(now.month());
-            Serial.print("/");
-            Serial.print(now.day());
-            Serial.print(" ");
-            Serial.print(now.hour());
-            Serial.print(":");
-            Serial.print(now.minute());
-            Serial.print(":");
-            Serial.println(now.second());
-
-            // Load time from RTC to ESP32 if no WiFi yet
-            if (!wifiConnected) {
-                syncTimeFromRTC();
-            }
-        }
-    } else {
-        rtcAvailable = false;
-        Serial.println("⚠ DS3231 RTC not found - using NTP only");
-    }
-
-    updateTimeSource();
-}
-
-void syncTimeFromNTP()
-{
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo)) {
-        ntpSynced = true;
-        Serial.println("✓ Time synced from NTP");
-        Serial.print("  ");
-        Serial.println(getTimeString());
-    } else {
-        ntpSynced = false;
-        Serial.println("✗ NTP sync failed");
-    }
-}
-
-void syncTimeFromRTC()
-{
-    if (!rtcAvailable) return;
-
-    DateTime now = rtc.now();
-
-    // Set ESP32 RTC from DS3231
-    struct tm timeinfo;
-    timeinfo.tm_year = now.year() - 1900;
-    timeinfo.tm_mon = now.month() - 1;
-    timeinfo.tm_mday = now.day();
-    timeinfo.tm_hour = now.hour();
-    timeinfo.tm_min = now.minute();
-    timeinfo.tm_sec = now.second();
-    timeinfo.tm_isdst = -1;
-
-    time_t t = mktime(&timeinfo);
-    struct timeval tv = { .tv_sec = t };
-    settimeofday(&tv, NULL);
-
-    Serial.println("✓ Time synced from RTC to ESP32");
-    Serial.print("  ");
-    Serial.println(getTimeString());
-}
-
-void syncRTCFromNTP()
-{
-    if (!rtcAvailable || !ntpSynced) return;
-
-    struct tm timeinfo;
-    if (!getLocalTime(&timeinfo)) {
-        Serial.println("✗ Cannot sync RTC - no NTP time");
-        return;
-    }
-
-    // Set DS3231 from ESP32 RTC (which has NTP time)
-    DateTime newTime(
-        timeinfo.tm_year + 1900,
-        timeinfo.tm_mon + 1,
-        timeinfo.tm_mday,
-        timeinfo.tm_hour,
-        timeinfo.tm_min,
-        timeinfo.tm_sec
-    );
-
-    rtc.adjust(newTime);
-    lastRTCSync = millis();
-
-    Serial.println("✓ RTC synced from NTP");
-    Serial.print("  ");
-    Serial.println(getTimeString());
-}
-
-void updateTimeSource()
-{
-    if (ntpSynced) {
-        timeSource = "ntp";
-    } else if (rtcAvailable) {
-        timeSource = "rtc";
-    } else {
-        struct tm timeinfo;
-        if (getLocalTime(&timeinfo)) {
-            timeSource = "esp32";
-        } else {
-            timeSource = "none";
-        }
-    }
-
-    Serial.print(">>> Time source: ");
-    Serial.println(getTimeSourceString());
-}
-
-String getTimeSourceString()
-{
-    if (timeSource == "ntp") {
-        return rtcAvailable ? "NTP + RTC" : "NTP only";
-    } else if (timeSource == "rtc") {
-        return "RTC only";
-    } else if (timeSource == "esp32") {
-        return "ESP32 RTC (unreliable)";
-    } else {
-        return "No time set";
-    }
+    server.send(200, "text/html; charset=UTF-8", html);
 }

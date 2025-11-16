@@ -23,11 +23,11 @@ Before starting, ensure you have:
 ### Step 1: Create Configuration File
 
 1. Navigate to `IOT/code/` directory
-2. You'll find two files:
-   - `config.h.template` - Template with placeholders
-   - `config.h` - Your actual credentials (not tracked by git)
-
-3. Open `config.h` and edit these lines:
+2. Copy `config.h.template` to `config.h`:
+   ```bash
+   cp config.h.template config.h
+   ```
+3. Edit `config.h` with your credentials:
 
 ```cpp
 #define WIFI_SSID     "YourNetworkName"     // Your WiFi name
@@ -48,7 +48,7 @@ Before starting, ensure you have:
 ### Step 2: Upload WiFi-Enabled Code
 
 1. Open Arduino IDE
-2. Open `IOT/code/petfeeder_wifi.ino`
+2. Open `IOT/code/03_petfeeder_wifi.ino`
 3. Verify `config.h` is in the same folder
 4. Select **Board: Arduino Nano ESP32**
 5. Select your **Port**

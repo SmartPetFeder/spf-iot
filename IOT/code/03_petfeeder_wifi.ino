@@ -327,7 +327,7 @@ void handleRoot()
     html += "</script>";
     html += "</head><body>";
     html += "<div class='container'>";
-    html += "<h1>🐾 PetFeeder Control Panel</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel 🐾</h1>";
 
     html += "<div class='status'>";
     html += "<strong>Device ID:</strong> " + deviceID + "<br>";
@@ -344,12 +344,12 @@ void handleRoot()
     html += "<div class='stat-box'><div class='stat-value'>" + String(servingTime) + "ms</div>Serving Time</div>";
     html += "</div>";
 
-    html += "<button class='button' onclick='dispense()'>🍽️ Dispense Food Now</button>";
-    html += "<button class='button' onclick='location.reload()'>🔄 Refresh</button>";
+    html += "<button class='button' onclick='dispense()'>Dispense Food Now</button>";
+    html += "<button class='button' onclick='location.reload()'>Refresh</button>";
 
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 /**

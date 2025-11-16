@@ -1,7 +1,7 @@
 /*
- * PetFeeder - Arduino Nano ESP32 with Remote Commands (IOT-009)
+ * PetFeeder - Arduino Nano ESP32 with RTC Timekeeping (IOT-010)
  *
- * Hardware: Arduino Nano ESP32
+ * Hardware: Arduino Nano ESP32 + DS3231 RTC (optional)
  * Features:
  * - Servo-based food dispensing
  * - BLE WiFi provisioning (no hardcoded credentials!)
@@ -14,10 +14,11 @@
  * - Remote command execution via MQTT
  * - Offline message buffering
  * - Web interface for local monitoring
- * - NTP time synchronization
+ * - Hybrid timekeeping: NTP + DS3231 RTC + ESP32 RTC
  * - Schedule management (up to 10 schedules)
  * - OTA firmware updates
  * - Command acknowledgment system
+ * - Accurate RTC with battery backup
  *
  * Pin Connections:
  * - Servo Motor: D9 (GPIO9)
@@ -25,6 +26,7 @@
  * - Plus Button: D7 (GPIO7) - Hold 5s for factory reset
  * - Minus Button: D6 (GPIO6)
  * - Status LED: D13 (built-in)
+ * - DS3231 RTC: SDA (GPIO11/A4), SCL (GPIO12/A5)
  *
  * MQTT Topics:
  * - Publish: petfeeder/{device_id}/status
@@ -54,6 +56,13 @@
  * - adjust_serving: Modify serving size
  * - firmware_update: OTA updates
  * - reboot: Restart device
+ *
+ * RTC Timekeeping (IOT-010):
+ * - DS3231 RTC module support (I2C)
+ * - NTP synchronization with fallback
+ * - RTC-to-NTP time sync on WiFi connection
+ * - Battery-backed time during power loss
+ * - Timezone configuration support
  */
 
 #include <ESP32Servo.h>
@@ -70,7 +79,10 @@
 #include <BLE2902.h>
 #include <ArduinoOTA.h>
 #include <HTTPUpdate.h>
+#include <Wire.h>
+#include <RTClib.h>
 #include "certs.h"  // Certificate definitions
+#include "config.h"  // WiFi credentials and configuration
 
 // Time definitions
 #define second 1000
@@ -143,8 +155,8 @@ WebServer server(80);
 Preferences preferences;
 bool wifiConnected = false;
 bool wifiConfigured = false;
-String wifiSSID = "";
-String wifiPassword = "";
+String wifiSSID = WIFI_SSID;
+String wifiPassword = WIFI_PASSWORD;
 unsigned long lastWiFiCheck = 0;
 const unsigned long wifiCheckInterval = 30000;
 int wifiRetryCount = 0;
@@ -155,11 +167,11 @@ WiFiClientSecure secureClient;
 PubSubClient mqttClient(secureClient);
 bool mqttConnected = false;
 bool mqttConfigured = false;
-bool mqttSecure = false;
-String mqttBroker = "";
-int mqttPort = 8883;  // Default secure port
-String mqttUser = "";
-String mqttPass = "";
+bool mqttSecure = MQTT_SECURE;
+String mqttBroker = MQTT_BROKER;
+int mqttPort = MQTT_PORT;
+String mqttUser = MQTT_USER;
+String mqttPass = MQTT_PASSWORD;
 unsigned long lastMqttReconnect = 0;
 const unsigned long mqttReconnectInterval = 5000;
 unsigned long lastStatusPublish = 0;
@@ -232,7 +244,19 @@ unsigned long mqttCommandsReceived = 0;
 // Device info
 String deviceID = "";
 String deviceName = "";
-String firmwareVersion = "7.0.0-commands";
+String firmwareVersion = "8.0.0-rtc";
+
+// RTC Configuration
+RTC_DS3231 rtc;
+bool rtcAvailable = false;
+bool ntpSynced = false;
+unsigned long lastRTCSync = 0;
+const unsigned long rtcSyncInterval = 3600000;  // Sync every hour
+String timeSource = "none";  // "ntp", "rtc", "esp32", or "none"
+
+// Timezone configuration (PST/PDT - adjust as needed)
+const long gmtOffset_sec = -28800;      // PST = UTC-8 hours
+const int daylightOffset_sec = 3600;    // +1 hour for daylight saving
 
 // Function prototypes
 void loadConfiguration();
@@ -267,6 +291,12 @@ void executeScheduledFeeding(int scheduleIndex);
 void adjustServing(int delta);
 void startOTAUpdate(String url);
 void setupOTA();
+void initializeRTC();
+void syncTimeFromNTP();
+void syncTimeFromRTC();
+void syncRTCFromNTP();
+void updateTimeSource();
+String getTimeSourceString();
 void publishStatus();
 void publishFeeding(String type, int amount);
 void publishAlert(String alertType, String message);
@@ -535,6 +565,9 @@ void setup()
     // Load schedules
     loadSchedules();
 
+    // Initialize RTC
+    initializeRTC();
+
     // Load and validate certificates
     Serial.println("\n>>> Loading certificates...");
     if (loadCertificates()) {
@@ -553,8 +586,17 @@ void setup()
         connectToWiFi();
 
         if (wifiConnected) {
+            // Sync time from NTP
             configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
             delay(2000);
+            syncTimeFromNTP();
+
+            // If RTC available, sync RTC from NTP
+            if (rtcAvailable) {
+                syncRTCFromNTP();
+            }
+
+            updateTimeSource();
             setupWebServer();
             setupOTA();
 
@@ -635,6 +677,12 @@ void loop()
         if (millis() - lastScheduleCheck > scheduleCheckInterval) {
             checkSchedules();
             lastScheduleCheck = millis();
+        }
+
+        // RTC sync check
+        if (rtcAvailable && ntpSynced && (millis() - lastRTCSync > rtcSyncInterval)) {
+            syncRTCFromNTP();
+            lastRTCSync = millis();
         }
 
         // MQTT handling
@@ -1522,10 +1570,12 @@ void handleRoot()
     html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
     html += "setInterval(()=>{location.reload()},30000)</script>";
     html += "</head><body><div class='container'>";
-    html += "<h1>🐾 PetFeeder Control Panel</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel 🐾</h1>";
     html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
     html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";
+    html += "<strong>Time Source:</strong> " + getTimeSourceString() + "<br>";
+    html += "<strong>RTC Module:</strong> " + String(rtcAvailable ? "Connected" : "Not detected") + "<br>";
     html += "<strong>WiFi:</strong> " + String(WiFi.RSSI()) + " dBm<br>";
     html += "<strong>MQTT:</strong> " + String(mqttConnected ? "Connected" : "Disconnected") + "<br>";
     html += "<strong>Uptime:</strong> " + String(millis() / 1000) + "s</div>";
@@ -1552,7 +1602,7 @@ void handleRoot()
     html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleStatus()
@@ -1575,7 +1625,12 @@ void handleStatus()
     doc["totalFeedings"] = totalFeedings;
     doc["manualFeedings"] = manualFeedings;
     doc["autoFeedings"] = autoFeedings;
+    doc["scheduledFeedings"] = scheduledFeedings;
+    doc["scheduleCount"] = scheduleCount;
     doc["time"] = getTimeString();
+    doc["rtcAvailable"] = rtcAvailable;
+    doc["ntpSynced"] = ntpSynced;
+    doc["timeSource"] = getTimeSourceString();
 
     String json;
     serializeJson(doc, json);
@@ -1617,7 +1672,7 @@ void handleSecurity()
     html += "<br><button class='button' onclick='location.href=\"/\"'>← Back</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleDispense()
@@ -2126,7 +2181,7 @@ void handleSchedules()
     html += "<br><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleCommands()
@@ -2161,5 +2216,152 @@ void handleCommands()
     html += "</table><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
+}
+
+// ===================================================================
+// RTC TIMEKEEPING FUNCTIONS
+// ===================================================================
+
+void initializeRTC()
+{
+    Serial.println("\n>>> Initializing RTC...");
+
+    // Initialize I2C
+    Wire.begin();
+
+    // Check if DS3231 is available
+    if (rtc.begin()) {
+        rtcAvailable = true;
+        Serial.println("✓ DS3231 RTC detected");
+
+        // Check if RTC has valid time
+        if (rtc.lostPower()) {
+            Serial.println("⚠ RTC lost power - time needs to be set");
+            rtcAvailable = false;  // Mark as unavailable until synced
+        } else {
+            DateTime now = rtc.now();
+            Serial.print("✓ RTC time: ");
+            Serial.print(now.year());
+            Serial.print("/");
+            Serial.print(now.month());
+            Serial.print("/");
+            Serial.print(now.day());
+            Serial.print(" ");
+            Serial.print(now.hour());
+            Serial.print(":");
+            Serial.print(now.minute());
+            Serial.print(":");
+            Serial.println(now.second());
+
+            // Load time from RTC to ESP32 if no WiFi yet
+            if (!wifiConnected) {
+                syncTimeFromRTC();
+            }
+        }
+    } else {
+        rtcAvailable = false;
+        Serial.println("⚠ DS3231 RTC not found - using NTP only");
+    }
+
+    updateTimeSource();
+}
+
+void syncTimeFromNTP()
+{
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo)) {
+        ntpSynced = true;
+        Serial.println("✓ Time synced from NTP");
+        Serial.print("  ");
+        Serial.println(getTimeString());
+    } else {
+        ntpSynced = false;
+        Serial.println("✗ NTP sync failed");
+    }
+}
+
+void syncTimeFromRTC()
+{
+    if (!rtcAvailable) return;
+
+    DateTime now = rtc.now();
+
+    // Set ESP32 RTC from DS3231
+    struct tm timeinfo;
+    timeinfo.tm_year = now.year() - 1900;
+    timeinfo.tm_mon = now.month() - 1;
+    timeinfo.tm_mday = now.day();
+    timeinfo.tm_hour = now.hour();
+    timeinfo.tm_min = now.minute();
+    timeinfo.tm_sec = now.second();
+    timeinfo.tm_isdst = -1;
+
+    time_t t = mktime(&timeinfo);
+    struct timeval tv = { .tv_sec = t };
+    settimeofday(&tv, NULL);
+
+    Serial.println("✓ Time synced from RTC to ESP32");
+    Serial.print("  ");
+    Serial.println(getTimeString());
+}
+
+void syncRTCFromNTP()
+{
+    if (!rtcAvailable || !ntpSynced) return;
+
+    struct tm timeinfo;
+    if (!getLocalTime(&timeinfo)) {
+        Serial.println("✗ Cannot sync RTC - no NTP time");
+        return;
+    }
+
+    // Set DS3231 from ESP32 RTC (which has NTP time)
+    DateTime newTime(
+        timeinfo.tm_year + 1900,
+        timeinfo.tm_mon + 1,
+        timeinfo.tm_mday,
+        timeinfo.tm_hour,
+        timeinfo.tm_min,
+        timeinfo.tm_sec
+    );
+
+    rtc.adjust(newTime);
+    lastRTCSync = millis();
+
+    Serial.println("✓ RTC synced from NTP");
+    Serial.print("  ");
+    Serial.println(getTimeString());
+}
+
+void updateTimeSource()
+{
+    if (ntpSynced) {
+        timeSource = "ntp";
+    } else if (rtcAvailable) {
+        timeSource = "rtc";
+    } else {
+        struct tm timeinfo;
+        if (getLocalTime(&timeinfo)) {
+            timeSource = "esp32";
+        } else {
+            timeSource = "none";
+        }
+    }
+
+    Serial.print(">>> Time source: ");
+    Serial.println(getTimeSourceString());
+}
+
+String getTimeSourceString()
+{
+    if (timeSource == "ntp") {
+        return rtcAvailable ? "NTP + RTC" : "NTP only";
+    } else if (timeSource == "rtc") {
+        return "RTC only";
+    } else if (timeSource == "esp32") {
+        return "ESP32 RTC (unreliable)";
+    } else {
+        return "No time set";
+    }
 }

@@ -1,5 +1,5 @@
 /*
- * PetFeeder - Arduino Nano ESP32 with RTC Timekeeping (IOT-010)
+ * PetFeeder - Arduino Nano ESP32 with Multi-Day Scheduling (IOT-011)
  *
  * Hardware: Arduino Nano ESP32 + DS3231 RTC (optional)
  * Features:
@@ -15,7 +15,7 @@
  * - Offline message buffering
  * - Web interface for local monitoring
  * - Hybrid timekeeping: NTP + DS3231 RTC + ESP32 RTC
- * - Schedule management (up to 10 schedules)
+ * - Day-of-week specific schedules (up to 10 schedules)
  * - OTA firmware updates
  * - Command acknowledgment system
  * - Accurate RTC with battery backup
@@ -63,6 +63,13 @@
  * - RTC-to-NTP time sync on WiFi connection
  * - Battery-backed time during power loss
  * - Timezone configuration support
+ *
+ * Multi-Day Scheduling (IOT-011):
+ * - Day-of-week specific schedules (Mon-Sun)
+ * - Different schedules for weekdays vs weekends
+ * - Bitmask-based day selection for efficient storage
+ * - Schedule validation based on current day
+ * - Enhanced web interface showing active days
  */
 
 #include <ESP32Servo.h>
@@ -82,6 +89,7 @@
 #include <Wire.h>
 #include <RTClib.h>
 #include "certs.h"  // Certificate definitions
+#include "config.h"  // WiFi credentials and configuration
 
 // Time definitions
 #define second 1000
@@ -115,13 +123,27 @@ int servingDelta = 150;
 int jerkPeriod = 700;
 unsigned long lastFeeding = 0;
 
-// Schedule management (IOT-009)
+// Schedule management (IOT-009, IOT-011)
 #define MAX_SCHEDULES 10
+
+// Day-of-week bitmask (IOT-011)
+#define DAY_SUNDAY    0b00000001  // Bit 0
+#define DAY_MONDAY    0b00000010  // Bit 1
+#define DAY_TUESDAY   0b00000100  // Bit 2
+#define DAY_WEDNESDAY 0b00001000  // Bit 3
+#define DAY_THURSDAY  0b00010000  // Bit 4
+#define DAY_FRIDAY    0b00100000  // Bit 5
+#define DAY_SATURDAY  0b01000000  // Bit 6
+#define DAY_EVERYDAY  0b01111111  // All days
+#define DAY_WEEKDAYS  0b00111110  // Mon-Fri
+#define DAY_WEEKENDS  0b01000001  // Sat-Sun
+
 struct Schedule {
     bool enabled;
     int hour;
     int minute;
     int amount;
+    uint8_t days;  // Bitmask for days (IOT-011)
     String description;
 };
 Schedule schedules[MAX_SCHEDULES];
@@ -154,8 +176,8 @@ WebServer server(80);
 Preferences preferences;
 bool wifiConnected = false;
 bool wifiConfigured = false;
-String wifiSSID = "";
-String wifiPassword = "";
+String wifiSSID = WIFI_SSID;
+String wifiPassword = WIFI_PASSWORD;
 unsigned long lastWiFiCheck = 0;
 const unsigned long wifiCheckInterval = 30000;
 int wifiRetryCount = 0;
@@ -166,11 +188,11 @@ WiFiClientSecure secureClient;
 PubSubClient mqttClient(secureClient);
 bool mqttConnected = false;
 bool mqttConfigured = false;
-bool mqttSecure = false;
-String mqttBroker = "";
-int mqttPort = 8883;  // Default secure port
-String mqttUser = "";
-String mqttPass = "";
+bool mqttSecure = MQTT_SECURE;
+String mqttBroker = MQTT_BROKER;
+int mqttPort = MQTT_PORT;
+String mqttUser = MQTT_USER;
+String mqttPass = MQTT_PASSWORD;
 unsigned long lastMqttReconnect = 0;
 const unsigned long mqttReconnectInterval = 5000;
 unsigned long lastStatusPublish = 0;
@@ -243,7 +265,7 @@ unsigned long mqttCommandsReceived = 0;
 // Device info
 String deviceID = "";
 String deviceName = "";
-String firmwareVersion = "8.0.0-rtc";
+String firmwareVersion = "9.0.0-multiday";
 
 // RTC Configuration
 RTC_DS3231 rtc;
@@ -282,12 +304,15 @@ void sendCommandResult(String commandId, String status, JsonDocument& data);
 void logCommand(String command, String status, String message, String commandId);
 void loadSchedules();
 void saveSchedules();
-void addSchedule(int hour, int minute, int amount, String description);
-void updateSchedule(int index, int hour, int minute, int amount, String description);
+void addSchedule(int hour, int minute, int amount, uint8_t days, String description);
+void updateSchedule(int index, int hour, int minute, int amount, uint8_t days, String description);
 void deleteSchedule(int index);
 void checkSchedules();
 void executeScheduledFeeding(int scheduleIndex);
 void adjustServing(int delta);
+uint8_t dayArrayToBitmask(JsonArray daysArray);
+String bitmaskToDayString(uint8_t dayMask);
+bool isDayActive(uint8_t dayMask, int dayOfWeek);
 void startOTAUpdate(String url);
 void setupOTA();
 void initializeRTC();
@@ -1310,8 +1335,15 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 int amount = sched["amount"] | servingTime;
                 String desc = sched["description"] | "";
 
+                // Parse days (IOT-011)
+                uint8_t days = DAY_EVERYDAY;  // Default to all days
+                if (sched.containsKey("days")) {
+                    JsonArray daysArray = sched["days"];
+                    days = dayArrayToBitmask(daysArray);
+                }
+
                 if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-                    addSchedule(hour, minute, amount, desc);
+                    addSchedule(hour, minute, amount, days, desc);
                     added++;
                 }
             }
@@ -1569,7 +1601,7 @@ void handleRoot()
     html += "<script>function dispense(){fetch('/dispense').then(()=>{alert('Feeding!');location.reload()})}";
     html += "setInterval(()=>{location.reload()},30000)</script>";
     html += "</head><body><div class='container'>";
-    html += "<h1>🐾 PetFeeder Control Panel</h1>";
+    html += "<h1>🐾 PetFeeder Control Panel 🐾</h1>";
     html += "<div class='status'><strong>Device:</strong> " + deviceName + "<br>";
     html += "<strong>Firmware:</strong> " + firmwareVersion + "<br>";
     html += "<strong>Time:</strong> " + getTimeString() + "<br>";
@@ -1601,7 +1633,7 @@ void handleRoot()
     html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleStatus()
@@ -1671,7 +1703,7 @@ void handleSecurity()
     html += "<br><button class='button' onclick='location.href=\"/\"'>← Back</button>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleDispense()
@@ -1812,6 +1844,7 @@ void loadSchedules()
         schedules[i].hour = preferences.getInt((prefix + "h").c_str(), 0);
         schedules[i].minute = preferences.getInt((prefix + "m").c_str(), 0);
         schedules[i].amount = preferences.getInt((prefix + "a").c_str(), servingTime);
+        schedules[i].days = preferences.getUChar((prefix + "dy").c_str(), DAY_EVERYDAY);  // IOT-011
         schedules[i].description = preferences.getString((prefix + "d").c_str(), "");
 
         if (schedules[i].enabled) {
@@ -1825,6 +1858,8 @@ void loadSchedules()
             Serial.print(" - ");
             Serial.print(schedules[i].amount);
             Serial.print("ms - ");
+            Serial.print(bitmaskToDayString(schedules[i].days));
+            Serial.print(" - ");
             Serial.println(schedules[i].description);
         }
     }
@@ -1840,6 +1875,7 @@ void saveSchedules()
         preferences.putInt((prefix + "h").c_str(), schedules[i].hour);
         preferences.putInt((prefix + "m").c_str(), schedules[i].minute);
         preferences.putInt((prefix + "a").c_str(), schedules[i].amount);
+        preferences.putUChar((prefix + "dy").c_str(), schedules[i].days);  // IOT-011
         preferences.putString((prefix + "d").c_str(), schedules[i].description);
     }
 
@@ -1848,7 +1884,7 @@ void saveSchedules()
     Serial.println(" schedules");
 }
 
-void addSchedule(int hour, int minute, int amount, String description)
+void addSchedule(int hour, int minute, int amount, uint8_t days, String description)
 {
     if (scheduleCount >= MAX_SCHEDULES) {
         Serial.println("✗ Schedule limit reached");
@@ -1859,6 +1895,7 @@ void addSchedule(int hour, int minute, int amount, String description)
     schedules[scheduleCount].hour = hour;
     schedules[scheduleCount].minute = minute;
     schedules[scheduleCount].amount = amount;
+    schedules[scheduleCount].days = days;  // IOT-011
     schedules[scheduleCount].description = description;
     scheduleCount++;
 
@@ -1868,10 +1905,12 @@ void addSchedule(int hour, int minute, int amount, String description)
     Serial.print(hour);
     Serial.print(":");
     if (minute < 10) Serial.print("0");
-    Serial.println(minute);
+    Serial.print(minute);
+    Serial.print(" - ");
+    Serial.println(bitmaskToDayString(days));
 }
 
-void updateSchedule(int index, int hour, int minute, int amount, String description)
+void updateSchedule(int index, int hour, int minute, int amount, uint8_t days, String description)
 {
     if (index < 0 || index >= scheduleCount) {
         Serial.println("✗ Invalid schedule index");
@@ -1881,6 +1920,7 @@ void updateSchedule(int index, int hour, int minute, int amount, String descript
     schedules[index].hour = hour;
     schedules[index].minute = minute;
     schedules[index].amount = amount;
+    schedules[index].days = days;  // IOT-011
     schedules[index].description = description;
 
     saveSchedules();
@@ -1919,11 +1959,13 @@ void checkSchedules()
 
     int currentHour = timeinfo.tm_hour;
     int currentMinute = timeinfo.tm_min;
+    int currentDay = timeinfo.tm_wday;  // 0=Sunday, 6=Saturday (IOT-011)
 
     for (int i = 0; i < scheduleCount; i++) {
         if (schedules[i].enabled &&
             schedules[i].hour == currentHour &&
-            schedules[i].minute == currentMinute) {
+            schedules[i].minute == currentMinute &&
+            isDayActive(schedules[i].days, currentDay)) {  // Check day (IOT-011)
 
             // Check if already fed this minute
             static int lastFedMinute = -1;
@@ -1989,6 +2031,8 @@ void publishSchedules()
         sched["hour"] = schedules[i].hour;
         sched["minute"] = schedules[i].minute;
         sched["amount"] = schedules[i].amount;
+        sched["days_mask"] = schedules[i].days;  // IOT-011
+        sched["days_string"] = bitmaskToDayString(schedules[i].days);  // IOT-011
         sched["description"] = schedules[i].description;
     }
 
@@ -1997,6 +2041,61 @@ void publishSchedules()
 
     mqttClient.publish(topicCommandResult.c_str(), payload.c_str(), false);
     Serial.println("✓ Schedules published");
+}
+
+// ===================================================================
+// DAY-OF-WEEK HELPER FUNCTIONS (IOT-011)
+// ===================================================================
+
+uint8_t dayArrayToBitmask(JsonArray daysArray)
+{
+    // Convert JSON array of day numbers to bitmask
+    // Input: [0,1,2,3,4] = Sun,Mon,Tue,Wed,Thu
+    // Output: 0b00011111
+    uint8_t mask = 0;
+
+    for (JsonVariant day : daysArray) {
+        int dayNum = day.as<int>();
+        if (dayNum >= 0 && dayNum <= 6) {
+            mask |= (1 << dayNum);
+        }
+    }
+
+    // If no days specified, default to everyday
+    if (mask == 0) {
+        mask = DAY_EVERYDAY;
+    }
+
+    return mask;
+}
+
+String bitmaskToDayString(uint8_t dayMask)
+{
+    // Convert bitmask to human-readable string
+    // Check for common patterns first
+    if (dayMask == DAY_EVERYDAY) return "Everyday";
+    if (dayMask == DAY_WEEKDAYS) return "Weekdays";
+    if (dayMask == DAY_WEEKENDS) return "Weekends";
+
+    // Build custom day string
+    String days = "";
+    const char* dayNames[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+    for (int i = 0; i < 7; i++) {
+        if (dayMask & (1 << i)) {
+            if (days.length() > 0) days += ",";
+            days += dayNames[i];
+        }
+    }
+
+    return days.length() > 0 ? days : "None";
+}
+
+bool isDayActive(uint8_t dayMask, int dayOfWeek)
+{
+    // Check if specific day (0=Sun, 6=Sat) is active in mask
+    if (dayOfWeek < 0 || dayOfWeek > 6) return false;
+    return (dayMask & (1 << dayOfWeek)) != 0;
 }
 
 // ===================================================================
@@ -2163,12 +2262,13 @@ void handleSchedules()
     html += "<h1>📅 Feeding Schedules</h1>";
 
     if (scheduleCount > 0) {
-        html += "<table><tr><th>#</th><th>Time</th><th>Amount</th><th>Description</th></tr>";
+        html += "<table><tr><th>#</th><th>Time</th><th>Days</th><th>Amount</th><th>Description</th></tr>";
         for (int i = 0; i < scheduleCount; i++) {
             html += "<tr><td>" + String(i) + "</td>";
             html += "<td>" + String(schedules[i].hour) + ":";
             if (schedules[i].minute < 10) html += "0";
             html += String(schedules[i].minute) + "</td>";
+            html += "<td>" + bitmaskToDayString(schedules[i].days) + "</td>";  // IOT-011
             html += "<td>" + String(schedules[i].amount) + "ms</td>";
             html += "<td>" + schedules[i].description + "</td></tr>";
         }
@@ -2180,7 +2280,7 @@ void handleSchedules()
     html += "<br><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 void handleCommands()
@@ -2215,7 +2315,7 @@ void handleCommands()
     html += "</table><a href='/' class='button'>← Back</a>";
     html += "</div></body></html>";
 
-    server.send(200, "text/html", html);
+    server.send(200, "text/html; charset=UTF-8", html);
 }
 
 // ===================================================================
