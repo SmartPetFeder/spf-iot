@@ -93,8 +93,8 @@ unsigned long bleConfigStartTime = 0;
 const unsigned long bleConfigTimeout = 5 * minute;  // 5 minutes timeout
 
 // NTP Configuration
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0;
+const char* ntpServer = NTP_SERVER;
+const long gmtOffset_sec = TIMEZONE_OFFSET;
 const int daylightOffset_sec = 0;
 
 // Statistics

@@ -73,7 +73,7 @@ We provide **10 versions** of the PetFeeder firmware. Pick the one that fits you
 
 ## Version 3: WiFi (config.h Configuration)
 
-**File:** `03_petfeeder_wifi.ino`
+**File:** `IOT-003_wifi.ino`
 **Config:** `config.h` (copy from `config.h.template`)
 
 ### Features
@@ -99,17 +99,17 @@ We provide **10 versions** of the PetFeeder firmware. Pick the one that fits you
    #define WIFI_SSID     "YourNetwork"
    #define WIFI_PASSWORD "YourPassword"
    ```
-3. Upload `03_petfeeder_wifi.ino`
+3. Upload `IOT-003_wifi.ino`
 4. Open Serial Monitor for IP address
 5. Access web interface
 
-📖 **Full Guide:** `03_WIFI_SETUP.md`
+📖 **Full Guide:** `IOT-003_WIFI_SETUP.md`
 
 ---
 
 ## Version 4: BLE Provisioning (No Hardcoding!)
 
-**File:** `04_petfeeder_ble_provisioning.ino`
+**File:** `IOT-004_ble_provisioning.ino`
 **Config:** `config.h` (provides defaults, can be overridden via BLE)
 
 ### Features
@@ -129,13 +129,13 @@ We provide **10 versions** of the PetFeeder firmware. Pick the one that fits you
 - Don't want credentials in code
 
 ### Setup
-1. Upload `04_petfeeder_ble_provisioning.ino`
+1. Upload `IOT-004_ble_provisioning.ino`
 2. Install "nRF Connect" app on phone
 3. Connect via Bluetooth
 4. Send WiFi credentials
 5. Done!
 
-📖 **Full Guide:** `04_BLE_PROVISIONING.md`
+📖 **Full Guide:** `IOT-004_BLE_PROVISIONING.md`
 
 ---
 
@@ -143,7 +143,7 @@ We provide **10 versions** of the PetFeeder firmware. Pick the one that fits you
 
 ### Version 05: Basic MQTT (No TLS)
 
-**File:** `05_petfeeder_mqtt.ino`
+**File:** `IOT-007_mqtt.ino`
 **Config:** `config.h` (WiFi + MQTT broker settings)
 
 **Features:**
@@ -159,7 +159,7 @@ We provide **10 versions** of the PetFeeder firmware. Pick the one that fits you
 
 ### Version 06: Secure MQTT with TLS ⭐ HiveMQ Ready!
 
-**File:** `06_petfeeder_secure.ino`
+**File:** `IOT-008_secure.ino`
 **Config:** `config.h` (includes HiveMQ Cloud settings!)
 
 **Features:**
@@ -185,7 +185,7 @@ We provide **10 versions** of the PetFeeder firmware. Pick the one that fits you
    #define MQTT_USER     "your-username"
    #define MQTT_PASSWORD "your-password"
    ```
-3. Upload `06_petfeeder_secure.ino`
+3. Upload `IOT-008_secure.ino`
 4. Connect automatically!
 
 ---
@@ -197,7 +197,7 @@ We provide **10 versions** of the PetFeeder firmware. Pick the one that fits you
 **09: Multi-Day Scheduling** - Day-of-week specific schedules (Mon-Sun)
 **10: Feeding History** - Complete with 100-event circular buffer, history tracking
 
-📖 **Full Guides:** `05_MQTT_SETUP.md`, `06_DEVICE_AUTH_SECURITY.md`, `07_REMOTE_COMMANDS.md`, `08_RTC_TIMEKEEPING.md`, `09_MULTI_SCHEDULE.md`, `10_FEEDING_HISTORY.md`
+📖 **Full Guides:** `IOT-007_MQTT_SETUP.md`, `IOT-008_DEVICE_AUTH_SECURITY.md`, `IOT-009_REMOTE_COMMANDS.md`, `IOT-010_RTC_TIMEKEEPING.md`, `IOT-011_MULTI_SCHEDULE.md`, `IOT-012_FEEDING_HISTORY.md`
 
 ---
 
@@ -272,7 +272,7 @@ Time: 5 hours
 1. Sign up for HiveMQ Cloud (free tier)
 2. Copy config.h.template to config.h
 3. Edit config.h with HiveMQ credentials
-4. Upload 06_petfeeder_secure.ino
+4. Upload IOT-008_secure.ino
 5. Device connects automatically!
 ✅ Done in 15 minutes with config.h!
 ```
@@ -280,7 +280,7 @@ Time: 5 hours
 ### Option C: Full Production (V10)
 ```
 1. Complete Option B setup
-2. Upload 10_petfeeder_history.ino
+2. Upload IOT-012_history.ino
 3. Get full features: schedules, history, RTC
 ✅ Production-ready PetFeeder!
 ```

@@ -57,8 +57,8 @@ int wifiRetryCount = 0;
 const int maxWifiRetries = 5;
 
 // NTP Configuration
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0;      // Adjust for your timezone
+const char* ntpServer = NTP_SERVER;
+const long gmtOffset_sec = TIMEZONE_OFFSET;
 const int daylightOffset_sec = 0;   // Adjust for daylight saving
 
 // Statistics

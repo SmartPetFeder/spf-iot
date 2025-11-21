@@ -53,7 +53,7 @@
 #define CHAR_UUID_SSID         "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define CHAR_UUID_PASSWORD     "1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e"
 #define CHAR_UUID_MQTT_BROKER  "2d71f5a1-8a4c-4c5e-9f3d-6e8b7c9d0e1f"
-#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f20"
+#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2a"
 #define CHAR_UUID_MQTT_USER    "4f93a7c3-ac6e-6e7a-ba5f-8aad9ebe2a3b"
 #define CHAR_UUID_MQTT_PASS    "5aa4b8d4-bd7f-7f8b-cb6a-9bbe0fcf3b4c"
 #define CHAR_UUID_STATUS       "d8de624e-140f-4a22-8594-e2216b84a5f2"
@@ -130,8 +130,8 @@ unsigned long bleConfigStartTime = 0;
 const unsigned long bleConfigTimeout = 5 * minute;
 
 // NTP
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0;
+const char* ntpServer = NTP_SERVER;
+const long gmtOffset_sec = TIMEZONE_OFFSET;
 const int daylightOffset_sec = 0;
 
 // Statistics

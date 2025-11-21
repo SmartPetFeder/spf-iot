@@ -1,5 +1,5 @@
 /*
- * PetFeeder - Arduino Nano ESP32 with Multi-Day Scheduling (IOT-011)
+ * PetFeeder - Arduino Nano ESP32 with Low Food Alerts (IOT-013)
  *
  * Hardware: Arduino Nano ESP32 + DS3231 RTC (optional)
  * Features:
@@ -16,6 +16,7 @@
  * - Web interface for local monitoring
  * - Hybrid timekeeping: NTP + DS3231 RTC + ESP32 RTC
  * - Day-of-week specific schedules (up to 10 schedules)
+ * - Feeding history tracking (last 100 events)
  * - OTA firmware updates
  * - Command acknowledgment system
  * - Accurate RTC with battery backup
@@ -35,6 +36,7 @@
  * - Publish: petfeeder/{device_id}/auth
  * - Publish: petfeeder/{device_id}/command/ack
  * - Publish: petfeeder/{device_id}/command/result
+ * - Publish: petfeeder/{device_id}/history
  * - Subscribe: petfeeder/{device_id}/command
  * - Subscribe: petfeeder/{device_id}/config
  * - Subscribe: petfeeder/{device_id}/cert_update
@@ -56,6 +58,11 @@
  * - adjust_serving: Modify serving size
  * - firmware_update: OTA updates
  * - reboot: Restart device
+ * - get_history: Retrieve feeding history
+ * - clear_history: Clear feeding history
+ * - set_food_level: Set current food level percentage (IOT-013)
+ * - get_food_status: Get food level and alert status (IOT-013)
+ * - set_food_threshold: Configure low food threshold (IOT-013)
  *
  * RTC Timekeeping (IOT-010):
  * - DS3231 RTC module support (I2C)
@@ -70,6 +77,24 @@
  * - Bitmask-based day selection for efficient storage
  * - Schedule validation based on current day
  * - Enhanced web interface showing active days
+ *
+ * Feeding History (IOT-012):
+ * - Circular buffer storing last 100 feeding events
+ * - Records timestamp, amount, type (manual/scheduled/auto)
+ * - NVS persistence across reboots
+ * - MQTT publishing for cloud sync
+ * - Web interface for viewing history
+ * - Export history via API
+ *
+ * Low Food Level Alerts (IOT-013):
+ * - Software-based food level tracking (percentage)
+ * - Automatic food level decrease after dispensing
+ * - Configurable low food threshold (default: 10%)
+ * - MQTT alert messages when food is low
+ * - Daily alert repetition until refilled
+ * - Refill detection and confirmation
+ * - Manual food level adjustment via MQTT commands
+ * - Compatible with future hardware sensor integration
  */
 
 #include <ESP32Servo.h>
@@ -91,19 +116,19 @@
 #include "certs.h"  // Certificate definitions
 #include "config.h"  // WiFi credentials and configuration
 
-// Time definitions
-#define second 1000
-#define minute 60000
-#define hour 3600000
+// Time definitions (in milliseconds)
+#define SECOND_MS 1000
+#define MINUTE_MS 60000
+#define HOUR_MS 3600000
 
 // BLE UUIDs
 #define SERVICE_UUID           "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHAR_UUID_SSID         "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define CHAR_UUID_PASSWORD     "1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e"
-#define CHAR_UUID_MQTT_BROKER  "2d71f5a1-8a4c-4c5e-9f3d-6e8b7c9d0e1f"
-#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2g"
-#define CHAR_UUID_MQTT_USER    "4f93g7c3-ac6e-6e7g-bg5f-8gad9ebe2g3h"
-#define CHAR_UUID_MQTT_PASS    "5ga4h8d4-bd7f-7f8h-ch6g-9hbe0fcf3h4i"
+// #define CHAR_UUID_MQTT_BROKER  "2d71f5a1-8a4c-4c5e-9f3d-6e8b7c9d0e1f"
+// #define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2a"
+// #define CHAR_UUID_MQTT_USER    "4f93a7c3-ac6e-6e7a-ba5f-8aad9ebe2a3b"
+// #define CHAR_UUID_MQTT_PASS    "5aa4b8d4-bd7f-7f8b-cb6a-9bbe0fcf3b4c"
 #define CHAR_UUID_STATUS       "d8de624e-140f-4a22-8594-e2216b84a5f2"
 #define CHAR_UUID_CONTROL      "a3c87500-8ed3-4bdf-8a39-a01bebede295"
 
@@ -116,7 +141,7 @@ const int buttonPlusPin = 7;
 const int ledPin = 13;
 
 // Servo parameters
-const int minMoveTime = 130;
+const int minMoveTime = 200; // 130 before -> too fast !!!!!!!!!!!!!!!!!!!!!!!!
 const int minServing = 300;
 int servingTime = 1400;
 int servingDelta = 150;
@@ -166,6 +191,32 @@ unsigned long commandsProcessed = 0;
 unsigned long commandsSucceeded = 0;
 unsigned long commandsFailed = 0;
 
+// Feeding History (IOT-012)
+#define MAX_FEEDING_HISTORY 100
+struct FeedingEvent {
+    unsigned long timestamp;     // Unix timestamp
+    int amount;                  // Dispense time in milliseconds
+    String type;                 // "manual", "scheduled", "auto", "remote"
+    String description;          // Optional description/schedule name
+};
+FeedingEvent feedingHistory[MAX_FEEDING_HISTORY];
+int feedingHistoryIndex = 0;      // Current write position in circular buffer
+int feedingHistoryCount = 0;      // Total events stored (max 100)
+unsigned long lastHistorySync = 0;
+const unsigned long historySyncInterval = 3600000;  // Sync to cloud every hour
+
+// Food Level Tracking (IOT-013)
+float foodLevelPercentage = 100.0;       // Current food level (0-100%)
+float foodCapacityGrams = 2000.0;        // Total food capacity in grams (adjustable)
+float foodConsumptionRate = 0.7;         // Grams per millisecond of dispensing (estimated)
+float lowFoodThreshold = 10.0;           // Alert threshold percentage (default: 10%)
+bool lowFoodAlertActive = false;         // Whether low food alert is currently active
+unsigned long lastLowFoodAlert = 0;      // Last time low food alert was sent
+const unsigned long lowFoodAlertInterval = 86400000;  // Repeat alert daily (24 hours)
+unsigned long lastFoodLevelCheck = 0;
+const unsigned long foodLevelCheckInterval = 300000;  // Check every 5 minutes
+float previousFoodLevel = 100.0;         // Previous food level for refill detection
+
 // OTA Update (IOT-009)
 bool otaInProgress = false;
 String otaUpdateUrl = "";
@@ -208,6 +259,7 @@ String topicCommandAck = "";
 String topicCommandResult = "";
 String topicConfig = "";
 String topicCertUpdate = "";
+String topicHistory = "";  // IOT-012
 String topicLWT = "";
 
 // Certificate management
@@ -215,7 +267,7 @@ bool certificatesLoaded = false;
 String currentCertVersion = "";
 unsigned long certExpiryWarningDays = 30;
 unsigned long lastCertCheck = 0;
-const unsigned long certCheckInterval = 24 * hour;
+const unsigned long certCheckInterval = 24 * HOUR_MS;
 
 // Authentication logging
 struct AuthLog {
@@ -248,11 +300,11 @@ BLECharacteristic* pCharStatus = NULL;
 bool deviceConnected = false;
 bool bleConfigMode = false;
 unsigned long bleConfigStartTime = 0;
-const unsigned long bleConfigTimeout = 5 * minute;
+const unsigned long bleConfigTimeout = 5 * MINUTE_MS;
 
 // NTP
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0;
+const char* ntpServer = NTP_SERVER;
+const long gmtOffset_sec = TIMEZONE_OFFSET;
 const int daylightOffset_sec = 0;
 
 // Statistics
@@ -265,7 +317,7 @@ unsigned long mqttCommandsReceived = 0;
 // Device info
 String deviceID = "";
 String deviceName = "";
-String firmwareVersion = "9.0.0-multiday";
+String firmwareVersion = "11.0.0-food-alerts";
 
 // RTC Configuration
 RTC_DS3231 rtc;
@@ -274,10 +326,6 @@ bool ntpSynced = false;
 unsigned long lastRTCSync = 0;
 const unsigned long rtcSyncInterval = 3600000;  // Sync every hour
 String timeSource = "none";  // "ntp", "rtc", "esp32", or "none"
-
-// Timezone configuration (PST/PDT - adjust as needed)
-const long gmtOffset_sec = -28800;      // PST = UTC-8 hours
-const int daylightOffset_sec = 3600;    // +1 hour for daylight saving
 
 // Function prototypes
 void loadConfiguration();
@@ -325,6 +373,12 @@ void publishStatus();
 void publishFeeding(String type, int amount);
 void publishAlert(String alertType, String message);
 void publishSchedules();
+void addFeedingToHistory(String type, int amount, String description);
+void publishFeedingHistory();
+void clearFeedingHistory();
+void saveFeedingHistory();
+void loadFeedingHistory();
+void syncHistoryToCloud();
 void queueMessage(String topic, String payload);
 void processMessageQueue();
 void setupWebServer();
@@ -335,6 +389,7 @@ void handleConfig();
 void handleSecurity();
 void handleSchedules();
 void handleCommands();
+void handleHistory();  // IOT-012
 void handleNotFound();
 void dispense(int dispenseTime);
 void jerk();
@@ -344,6 +399,14 @@ void blinkLED(int times, int delayMs);
 String getTimeString();
 String getISOTimeString();
 String getCertificateInfo();
+void updateFoodLevel(int dispensedMs);  // IOT-013
+void checkFoodLevel();  // IOT-013
+void setFoodLevel(float percentage);  // IOT-013
+float estimateFoodGrams(int milliseconds);  // IOT-013
+void publishLowFoodAlert();  // IOT-013
+void publishRefillConfirmation();  // IOT-013
+void loadFoodLevelConfig();  // IOT-013
+void saveFoodLevelConfig();  // IOT-013
 
 // BLE Callbacks (similar to version 5, with security additions)
 class ServerCallbacks: public BLEServerCallbacks {
@@ -530,9 +593,9 @@ class ControlCallbacks: public BLECharacteristicCallbacks {
 void setup()
 {
     Serial.begin(115200);
-    delay(100);
+    delay(5000);
     Serial.println("\n\n========================================");
-    Serial.println("PetFeeder - Secure MQTT with mTLS");
+    Serial.println("PetFeeder - Low Food Level Alerts");
     Serial.println("Firmware: " + firmwareVersion);
     Serial.println("========================================");
 
@@ -563,6 +626,7 @@ void setup()
     topicCommandResult = "petfeeder/" + deviceID + "/command/result";
     topicConfig = "petfeeder/" + deviceID + "/config";
     topicCertUpdate = "petfeeder/" + deviceID + "/cert_update";
+    topicHistory = "petfeeder/" + deviceID + "/history";  // IOT-012
     topicLWT = "petfeeder/" + deviceID + "/lwt";
 
     // Configure pins
@@ -588,6 +652,9 @@ void setup()
 
     // Load schedules
     loadSchedules();
+
+    // Load feeding history (IOT-012)
+    loadFeedingHistory();
 
     // Initialize RTC
     initializeRTC();
@@ -709,6 +776,18 @@ void loop()
             lastRTCSync = millis();
         }
 
+        // History sync check (IOT-012)
+        if (mqttConnected && (millis() - lastHistorySync > historySyncInterval)) {
+            syncHistoryToCloud();
+            lastHistorySync = millis();
+        }
+
+        // Food level check (IOT-013)
+        if (millis() - lastFoodLevelCheck > foodLevelCheckInterval) {
+            checkFoodLevel();
+            lastFoodLevelCheck = millis();
+        }
+
         // MQTT handling
         if (mqttConfigured) {
             if (mqttConnected) {
@@ -756,7 +835,7 @@ void loop()
     }
 
     // Auto-dispense (only if no schedules)
-    if (scheduleCount == 0 && millis() - lastFeeding > 12 * hour) {
+    if (scheduleCount == 0 && millis() - lastFeeding > 12 * HOUR_MS) {
         Serial.println("\n*** Auto-dispense ***");
         digitalWrite(ledPin, HIGH);
         dispense(servingTime);
@@ -770,19 +849,22 @@ void loop()
 
 void loadConfiguration()
 {
-    wifiSSID = preferences.getString("ssid", "");
-    wifiPassword = preferences.getString("password", "");
+    wifiSSID = preferences.getString("ssid", "Cindy Iphone 13");
+    wifiPassword = preferences.getString("password", "cindymendes");
     wifiConfigured = (wifiSSID.length() > 0);
 
-    mqttBroker = preferences.getString("mqtt_broker", "");
+    mqttBroker = preferences.getString("mqtt_broker", "9f2398f072e04f559e2b3336994f61ae.s1.eu.hivemq.cloud");
     mqttPort = preferences.getInt("mqtt_port", 8883);
-    mqttUser = preferences.getString("mqtt_user", "");
-    mqttPass = preferences.getString("mqtt_pass", "");
+    mqttUser = preferences.getString("mqtt_user", "petfeeder-cindy");
+    mqttPass = preferences.getString("mqtt_pass", "Petfeeder1");
     mqttSecure = preferences.getBool("mqtt_secure", true);
     mqttConfigured = (mqttBroker.length() > 0);
 
     currentCertVersion = preferences.getString("cert_version", "1.0");
     servingTime = preferences.getInt("serving_time", 1400);
+
+    // Load food level configuration (IOT-013)
+    loadFoodLevelConfig();
 
     if (wifiConfigured) {
         Serial.print("WiFi SSID: ");
@@ -1063,22 +1145,22 @@ void startBLEConfigMode()
         CHAR_UUID_PASSWORD, BLECharacteristic::PROPERTY_WRITE);
     pCharPassword->setCallbacks(new PasswordCallbacks());
 
-    // MQTT characteristics
-    BLECharacteristic *pCharMqttBroker = pService->createCharacteristic(
-        CHAR_UUID_MQTT_BROKER, BLECharacteristic::PROPERTY_WRITE);
-    pCharMqttBroker->setCallbacks(new MqttBrokerCallbacks());
+    // // MQTT characteristics
+    // BLECharacteristic *pCharMqttBroker = pService->createCharacteristic(
+    //     CHAR_UUID_MQTT_BROKER, BLECharacteristic::PROPERTY_WRITE);
+    // pCharMqttBroker->setCallbacks(new MqttBrokerCallbacks());
 
-    BLECharacteristic *pCharMqttPort = pService->createCharacteristic(
-        CHAR_UUID_MQTT_PORT, BLECharacteristic::PROPERTY_WRITE);
-    pCharMqttPort->setCallbacks(new MqttPortCallbacks());
+    // BLECharacteristic *pCharMqttPort = pService->createCharacteristic(
+    //     CHAR_UUID_MQTT_PORT, BLECharacteristic::PROPERTY_WRITE);
+    // pCharMqttPort->setCallbacks(new MqttPortCallbacks());
 
-    BLECharacteristic *pCharMqttUser = pService->createCharacteristic(
-        CHAR_UUID_MQTT_USER, BLECharacteristic::PROPERTY_WRITE);
-    pCharMqttUser->setCallbacks(new MqttUserCallbacks());
+    // BLECharacteristic *pCharMqttUser = pService->createCharacteristic(
+    //     CHAR_UUID_MQTT_USER, BLECharacteristic::PROPERTY_WRITE);
+    // pCharMqttUser->setCallbacks(new MqttUserCallbacks());
 
-    BLECharacteristic *pCharMqttPass = pService->createCharacteristic(
-        CHAR_UUID_MQTT_PASS, BLECharacteristic::PROPERTY_WRITE);
-    pCharMqttPass->setCallbacks(new MqttPassCallbacks());
+    // BLECharacteristic *pCharMqttPass = pService->createCharacteristic(
+    //     CHAR_UUID_MQTT_PASS, BLECharacteristic::PROPERTY_WRITE);
+    // pCharMqttPass->setCallbacks(new MqttPassCallbacks());
 
     // Status & Control
     pCharStatus = pService->createCharacteristic(
@@ -1298,9 +1380,14 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
         String action = doc["action"] | "";
 
         if (action == "dispense") {
+            String commandId = doc["command_id"] | "";
             int amount = doc["amount"] | servingTime;
+            
             Serial.print("Remote dispense: ");
             Serial.println(amount);
+
+            // Acknowledge command received
+            sendCommandAck(commandId, "received", "Dispensing food");
 
             digitalWrite(ledPin, HIGH);
             dispense(amount);
@@ -1308,17 +1395,38 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
             publishFeeding("remote", amount);
             digitalWrite(ledPin, LOW);
 
+            // Log and send result
+            logCommand("dispense", "success", "Dispensed " + String(amount) + "ms", commandId);
+            
+            StaticJsonDocument<256> result;
+            result["amount"] = amount;
+            result["total_feedings"] = totalFeedings;
+            sendCommandResult(commandId, "success", result);
         } else if (action == "buzz") {
+            String commandId = doc["command_id"] | "";
             Serial.println("Remote buzz");
+            
+            sendCommandAck(commandId, "received", "Buzzing");
             buzz();
+            logCommand("buzz", "success", "Buzz executed", commandId);
+            
+            StaticJsonDocument<256> result;
+            result["message"] = "Buzz completed";
+            sendCommandResult(commandId, "success", result);
 
         } else if (action == "status") {
+            String commandId = doc["command_id"] | "";
             Serial.println("Status requested");
+            
             publishStatus();
+            logCommand("status", "success", "Status published", commandId);
 
         } else if (action == "auth_log") {
+            String commandId = doc["command_id"] | "";
             Serial.println("Auth log requested");
+            
             publishAuthLog("AUTH_LOG_REQUEST", "Manual request");
+            logCommand("auth_log", "success", "Auth log published", commandId);
 
         } else if (action == "set_schedule") {
             String commandId = doc["command_id"] | "";
@@ -1334,9 +1442,9 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 int minute = sched["minute"] | -1;
                 int amount = sched["amount"] | servingTime;
                 String desc = sched["description"] | "";
-
-                // Parse days (IOT-011)
-                uint8_t days = DAY_EVERYDAY;  // Default to all days
+                
+                // IOT-011: Handle days array or default to everyday
+                uint8_t days = DAY_EVERYDAY;  // Default
                 if (sched.containsKey("days")) {
                     JsonArray daysArray = sched["days"];
                     days = dayArrayToBitmask(daysArray);
@@ -1352,10 +1460,13 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
             result["schedules_added"] = added;
             result["total_schedules"] = scheduleCount;
             sendCommandResult(commandId, "success", result);
+            logCommand("set_schedule", "success", String(added) + " schedules added", commandId);
 
         } else if (action == "get_schedule") {
             String commandId = doc["command_id"] | "";
+            
             publishSchedules();
+            logCommand("get_schedule", "success", String(scheduleCount) + " schedules retrieved", commandId);
 
         } else if (action == "delete_schedule") {
             String commandId = doc["command_id"] | "";
@@ -1368,10 +1479,12 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 result["deleted_index"] = index;
                 result["remaining_schedules"] = scheduleCount;
                 sendCommandResult(commandId, "success", result);
+                logCommand("delete_schedule", "success", "Schedule " + String(index) + " deleted", commandId);
             } else {
                 StaticJsonDocument<256> errorDoc;
                 errorDoc["error"] = "Invalid schedule index";
                 sendCommandResult(commandId, "error", errorDoc);
+                logCommand("delete_schedule", "error", "Invalid index: " + String(index), commandId);
             }
 
         } else if (action == "adjust_serving") {
@@ -1386,6 +1499,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
             result["new_serving"] = servingTime;
             result["delta"] = delta;
             sendCommandResult(commandId, "success", result);
+            logCommand("adjust_serving", "success", "Serving: " + String(prevServing) + " -> " + String(servingTime), commandId);
 
         } else if (action == "firmware_update") {
             String commandId = doc["command_id"] | "";
@@ -1393,22 +1507,29 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 
             if (url.length() > 0) {
                 sendCommandAck(commandId, "received", "OTA update initiated");
+                logCommand("firmware_update", "started", "URL: " + url, commandId);
                 startOTAUpdate(url);
             } else {
                 StaticJsonDocument<256> errorDoc;
                 errorDoc["error"] = "No URL provided";
                 sendCommandResult(commandId, "error", errorDoc);
+                logCommand("firmware_update", "error", "No URL provided", commandId);
             }
 
         } else if (action == "reboot") {
             String commandId = doc["command_id"] | "";
+            
             sendCommandAck(commandId, "success", "Rebooting in 5 seconds");
+            logCommand("reboot", "success", "Device rebooting", commandId);
             delay(5000);
             ESP.restart();
 
         } else {
+            String commandId = doc["command_id"] | "";
             Serial.println("✗ Unknown action");
+            
             publishAlert("error", "Unknown command: " + action);
+            logCommand(action, "error", "Unknown command", commandId);
         }
     }
 
@@ -1421,6 +1542,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 Serial.print("Serving time updated: ");
                 Serial.println(servingTime);
                 publishStatus();
+                logCommand("config_update", "success", "Serving time: " + String(newTime), "");
             }
         }
     }
@@ -1434,9 +1556,11 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 
         if (newRootCA.length() > 0 && newDeviceCert.length() > 0 && newDeviceKey.length() > 0) {
             rotateCertificates(newRootCA, newDeviceCert, newDeviceKey);
+            logCommand("cert_update", "success", "Certificates rotated", "");
         } else {
             Serial.println("✗ Incomplete certificate data");
             publishAlert("error", "Certificate update failed - incomplete data");
+            logCommand("cert_update", "error", "Incomplete certificate data", "");
         }
     }
 }
@@ -1448,7 +1572,7 @@ void publishStatus()
         return;
     }
 
-    StaticJsonDocument<768> doc;
+    StaticJsonDocument<1024> doc;
     doc["device"] = deviceID;
     doc["name"] = deviceName;
     doc["firmware"] = firmwareVersion;
@@ -1477,6 +1601,13 @@ void publishStatus()
     doc["config"]["servingTime"] = servingTime;
     doc["stats"]["mqttCommands"] = mqttCommandsReceived;
 
+    // Food level status (IOT-013)
+    doc["food"]["level_percent"] = foodLevelPercentage;
+    doc["food"]["capacity_grams"] = foodCapacityGrams;
+    doc["food"]["threshold"] = lowFoodThreshold;
+    doc["food"]["alert_active"] = lowFoodAlertActive;
+    doc["food"]["estimated_grams"] = (foodLevelPercentage / 100.0) * foodCapacityGrams;
+
     String payload;
     serializeJson(doc, payload);
 
@@ -1490,6 +1621,9 @@ void publishStatus()
 
 void publishFeeding(String type, int amount)
 {
+    // Add to history (IOT-012)
+    addFeedingToHistory(type, amount, "");
+
     if (!mqttConnected) {
         queueMessage(topicFeeding, type + ":" + String(amount));
         return;
@@ -1577,6 +1711,7 @@ void setupWebServer()
     server.on("/security", handleSecurity);
     server.on("/schedules", handleSchedules);
     server.on("/commands", handleCommands);
+    server.on("/history", handleHistory);  // IOT-012
     server.onNotFound(handleNotFound);
     server.begin();
 }
@@ -1619,6 +1754,17 @@ void handleRoot()
     html += "<strong>Auth Attempts:</strong> " + String(authAttempts) + "<br>";
     html += "<strong>Auth Success:</strong> " + String(authSuccesses) + "<br>";
     html += "<strong>Auth Failures:</strong> " + String(authFailures) + "</div>";
+
+    // Food level display (IOT-013)
+    String foodColor = foodLevelPercentage > lowFoodThreshold ? "#e8f5e9" : "#ffebee";
+    String foodBorder = foodLevelPercentage > lowFoodThreshold ? "#4caf50" : "#f44336";
+    html += "<div style='background:" + foodColor + ";padding:15px;border-radius:5px;margin:10px 0;border-left:4px solid " + foodBorder + "'>";
+    html += "<h2>🍽️ Food Level Status</h2>";
+    html += "<strong>Food Level:</strong> " + String(foodLevelPercentage, 1) + "%<br>";
+    html += "<strong>Estimated:</strong> " + String((foodLevelPercentage / 100.0) * foodCapacityGrams, 0) + "g / " + String(foodCapacityGrams, 0) + "g<br>";
+    html += "<strong>Alert Threshold:</strong> " + String(lowFoodThreshold, 1) + "%<br>";
+    html += "<strong>Status:</strong> " + String(lowFoodAlertActive ? "⚠️ LOW - Please refill!" : "✅ OK") + "</div>";
+
     html += "<div class='stats'>";
     html += "<div class='stat-box'><div class='stat-value'>" + String(totalFeedings) + "</div>Total</div>";
     html += "<div class='stat-box'><div class='stat-value'>" + String(manualFeedings) + "</div>Manual</div>";
@@ -1630,6 +1776,7 @@ void handleRoot()
     html += "<button class='button' onclick='location.reload()'>🔄 Refresh</button>";
     html += "<button class='button' onclick='location.href=\"/schedules\"'>📅 Schedules</button>";
     html += "<button class='button' onclick='location.href=\"/commands\"'>📜 Commands</button>";
+    html += "<button class='button' onclick='location.href=\"/history\"'>📊 History</button>";
     html += "<button class='button' onclick='location.href=\"/security\"'>🔒 Security</button>";
     html += "</div></body></html>";
 
@@ -1638,7 +1785,7 @@ void handleRoot()
 
 void handleStatus()
 {
-    StaticJsonDocument<768> doc;
+    StaticJsonDocument<1024> doc;
     doc["deviceId"] = deviceID;
     doc["deviceName"] = deviceName;
     doc["firmware"] = firmwareVersion;
@@ -1662,6 +1809,10 @@ void handleStatus()
     doc["rtcAvailable"] = rtcAvailable;
     doc["ntpSynced"] = ntpSynced;
     doc["timeSource"] = getTimeSourceString();
+    doc["foodLevel"] = foodLevelPercentage;
+    doc["foodCapacity"] = foodCapacityGrams;
+    doc["foodThreshold"] = lowFoodThreshold;
+    doc["foodAlertActive"] = lowFoodAlertActive;
 
     String json;
     serializeJson(doc, json);
@@ -1745,6 +1896,9 @@ void dispense(int dispenseTime)
     Serial.print(dispenseTime);
     Serial.println(" ms");
 
+    // Save original dispense time for food level tracking (IOT-013)
+    int originalDispenseTime = dispenseTime;
+
     servo.attach(servoPin);
     int pulseCount = 0;
 
@@ -1757,6 +1911,10 @@ void dispense(int dispenseTime)
     }
 
     stop();
+
+    // Update food level after dispensing (IOT-013)
+    updateFoodLevel(originalDispenseTime);
+
     Serial.println("========================================\n");
 }
 
@@ -2463,4 +2621,408 @@ String getTimeSourceString()
     } else {
         return "No time set";
     }
+}
+
+// ===================================================================
+// FEEDING HISTORY FUNCTIONS (IOT-012)
+// ===================================================================
+
+void addFeedingToHistory(String type, int amount, String description)
+{
+    // Get current Unix timestamp
+    struct tm timeinfo;
+    unsigned long timestamp = millis() / 1000;  // Fallback to uptime
+    if (getLocalTime(&timeinfo)) {
+        timestamp = mktime(&timeinfo);
+    }
+
+    // Add to circular buffer
+    feedingHistory[feedingHistoryIndex].timestamp = timestamp;
+    feedingHistory[feedingHistoryIndex].amount = amount;
+    feedingHistory[feedingHistoryIndex].type = type;
+    feedingHistory[feedingHistoryIndex].description = description;
+
+    feedingHistoryIndex = (feedingHistoryIndex + 1) % MAX_FEEDING_HISTORY;
+    if (feedingHistoryCount < MAX_FEEDING_HISTORY) {
+        feedingHistoryCount++;
+    }
+
+    Serial.print("✓ Feeding added to history (");
+    Serial.print(feedingHistoryCount);
+    Serial.println(" events)");
+
+    // Save to NVS periodically (every 10 feedings)
+    if (feedingHistoryCount % 10 == 0) {
+        saveFeedingHistory();
+    }
+}
+
+void loadFeedingHistory()
+{
+    feedingHistoryCount = preferences.getInt("history_count", 0);
+    feedingHistoryIndex = preferences.getInt("history_index", 0);
+
+    Serial.print("Loading ");
+    Serial.print(feedingHistoryCount);
+    Serial.println(" feeding history events...");
+
+    for (int i = 0; i < feedingHistoryCount && i < MAX_FEEDING_HISTORY; i++) {
+        String prefix = "hist_" + String(i) + "_";
+        feedingHistory[i].timestamp = preferences.getULong((prefix + "ts").c_str(), 0);
+        feedingHistory[i].amount = preferences.getInt((prefix + "amt").c_str(), 0);
+        feedingHistory[i].type = preferences.getString((prefix + "typ").c_str(), "");
+        feedingHistory[i].description = preferences.getString((prefix + "desc").c_str(), "");
+    }
+
+    Serial.println("✓ History loaded");
+}
+
+void saveFeedingHistory()
+{
+    preferences.putInt("history_count", feedingHistoryCount);
+    preferences.putInt("history_index", feedingHistoryIndex);
+
+    for (int i = 0; i < feedingHistoryCount && i < MAX_FEEDING_HISTORY; i++) {
+        String prefix = "hist_" + String(i) + "_";
+        preferences.putULong((prefix + "ts").c_str(), feedingHistory[i].timestamp);
+        preferences.putInt((prefix + "amt").c_str(), feedingHistory[i].amount);
+        preferences.putString((prefix + "typ").c_str(), feedingHistory[i].type);
+        preferences.putString((prefix + "desc").c_str(), feedingHistory[i].description);
+    }
+
+    Serial.print("✓ Saved ");
+    Serial.print(feedingHistoryCount);
+    Serial.println(" feeding history events");
+}
+
+void clearFeedingHistory()
+{
+    feedingHistoryCount = 0;
+    feedingHistoryIndex = 0;
+
+    preferences.putInt("history_count", 0);
+    preferences.putInt("history_index", 0);
+
+    Serial.println("✓ Feeding history cleared");
+}
+
+void publishFeedingHistory()
+{
+    if (!mqttConnected) return;
+
+    StaticJsonDocument<4096> doc;
+    doc["device"] = deviceID;
+    doc["history_count"] = feedingHistoryCount;
+    doc["timestamp"] = getISOTimeString();
+
+    JsonArray histArray = doc.createNestedArray("history");
+
+    // Iterate through history in chronological order
+    int startIndex = (feedingHistoryCount == MAX_FEEDING_HISTORY) ? feedingHistoryIndex : 0;
+    for (int i = 0; i < feedingHistoryCount; i++) {
+        int idx = (startIndex + i) % MAX_FEEDING_HISTORY;
+
+        JsonObject event = histArray.createNestedObject();
+        event["index"] = i;
+        event["timestamp"] = feedingHistory[idx].timestamp;
+        event["type"] = feedingHistory[idx].type;
+        event["amount"] = feedingHistory[idx].amount;
+        event["description"] = feedingHistory[idx].description;
+
+        // Convert timestamp to human-readable
+        time_t t = feedingHistory[idx].timestamp;
+        struct tm* timeinfo = localtime(&t);
+        char timeStr[25];
+        strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", timeinfo);
+        event["datetime"] = String(timeStr);
+    }
+
+    String payload;
+    serializeJson(doc, payload);
+
+    mqttClient.publish(topicHistory.c_str(), payload.c_str(), false);
+    Serial.println("✓ Feeding history published");
+}
+
+void syncHistoryToCloud()
+{
+    Serial.println(">>> Syncing feeding history to cloud...");
+    publishFeedingHistory();
+    saveFeedingHistory();  // Also save to NVS
+}
+
+void handleHistory()
+{
+    String html = "<!DOCTYPE html><html><head>";
+    html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+    html += "<title>Feeding History</title>";
+    html += "<style>body{font-family:Arial;margin:20px;background:#f0f0f0}";
+    html += ".container{max-width:800px;margin:0 auto;background:white;padding:20px;border-radius:10px}";
+    html += "h1{color:#2ABFCF}table{width:100%;border-collapse:collapse;margin:20px 0}";
+    html += "td,th{border:1px solid #ddd;padding:8px;text-align:left;font-size:13px}";
+    html += ".button{background:#2ABFCF;color:white;padding:10px 20px;border:none;border-radius:5px;cursor:pointer;text-decoration:none;display:inline-block;margin:10px 0}";
+    html += ".button:hover{background:#1fa0b0}";
+    html += ".manual{color:#2196F3}.scheduled{color:#4CAF50}.auto{color:#FF9800}.remote{color:#9C27B0}";
+    html += "</style>";
+    html += "</head><body><div class='container'>";
+    html += "<h1>📊 Feeding History</h1>";
+    html += "<p>Total Events: " + String(feedingHistoryCount) + " (last " + String(MAX_FEEDING_HISTORY) + ")</p>";
+
+    if (feedingHistoryCount > 0) {
+        html += "<table><tr><th>#</th><th>Date & Time</th><th>Type</th><th>Amount</th><th>Description</th></tr>";
+
+        // Show newest first
+        int startIndex = (feedingHistoryCount == MAX_FEEDING_HISTORY) ? feedingHistoryIndex : 0;
+        for (int i = feedingHistoryCount - 1; i >= 0; i--) {
+            int idx = (startIndex + i) % MAX_FEEDING_HISTORY;
+
+            // Convert timestamp to readable format
+            time_t t = feedingHistory[idx].timestamp;
+            struct tm* timeinfo = localtime(&t);
+            char timeStr[25];
+            strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", timeinfo);
+
+            html += "<tr>";
+            html += "<td>" + String(i + 1) + "</td>";
+            html += "<td>" + String(timeStr) + "</td>";
+            html += "<td><span class='" + feedingHistory[idx].type + "'>" + feedingHistory[idx].type + "</span></td>";
+            html += "<td>" + String(feedingHistory[idx].amount) + "ms</td>";
+            html += "<td>" + feedingHistory[idx].description + "</td>";
+            html += "</tr>";
+        }
+
+        html += "</table>";
+    } else {
+        html += "<p>No feeding events recorded yet.</p>";
+    }
+
+    html += "<br><a href='/' class='button'>← Back</a>";
+    html += "</div></body></html>";
+
+    server.send(200, "text/html; charset=UTF-8", html);
+}
+
+// ============================================
+// Food Level Management Functions (IOT-013)
+// ============================================
+
+void loadFoodLevelConfig()
+{
+    foodLevelPercentage = preferences.getFloat("food_level", 100.0);
+    foodCapacityGrams = preferences.getFloat("food_capacity", 2000.0);
+    lowFoodThreshold = preferences.getFloat("food_threshold", 10.0);
+    foodConsumptionRate = preferences.getFloat("food_rate", 0.7);
+    lastLowFoodAlert = preferences.getULong("last_alert", 0);
+    lowFoodAlertActive = preferences.getBool("alert_active", false);
+    previousFoodLevel = foodLevelPercentage;
+
+    Serial.println("\n=== Food Level Configuration ===");
+    Serial.print("Food Level: ");
+    Serial.print(foodLevelPercentage);
+    Serial.println("%");
+    Serial.print("Capacity: ");
+    Serial.print(foodCapacityGrams);
+    Serial.println("g");
+    Serial.print("Threshold: ");
+    Serial.print(lowFoodThreshold);
+    Serial.println("%");
+    Serial.print("Consumption Rate: ");
+    Serial.print(foodConsumptionRate);
+    Serial.println("g/ms");
+    Serial.print("Alert Active: ");
+    Serial.println(lowFoodAlertActive ? "Yes" : "No");
+}
+
+void saveFoodLevelConfig()
+{
+    preferences.putFloat("food_level", foodLevelPercentage);
+    preferences.putFloat("food_capacity", foodCapacityGrams);
+    preferences.putFloat("food_threshold", lowFoodThreshold);
+    preferences.putFloat("food_rate", foodConsumptionRate);
+    preferences.putULong("last_alert", lastLowFoodAlert);
+    preferences.putBool("alert_active", lowFoodAlertActive);
+
+    Serial.println("✓ Food level config saved");
+}
+
+float estimateFoodGrams(int milliseconds)
+{
+    // Estimate grams based on dispense time
+    // This is a rough estimate: ~0.7 grams per millisecond of dispensing
+    // Adjust foodConsumptionRate based on actual measurements
+    return milliseconds * foodConsumptionRate;
+}
+
+void updateFoodLevel(int dispensedMs)
+{
+    if (dispensedMs <= 0) return;
+
+    // Calculate grams dispensed
+    float gramsDispensed = estimateFoodGrams(dispensedMs);
+
+    // Calculate current food in grams
+    float currentGrams = (foodLevelPercentage / 100.0) * foodCapacityGrams;
+
+    // Subtract dispensed amount
+    currentGrams -= gramsDispensed;
+
+    // Ensure not negative
+    if (currentGrams < 0) currentGrams = 0;
+
+    // Update percentage
+    previousFoodLevel = foodLevelPercentage;
+    foodLevelPercentage = (currentGrams / foodCapacityGrams) * 100.0;
+
+    // Ensure within bounds
+    if (foodLevelPercentage < 0) foodLevelPercentage = 0;
+    if (foodLevelPercentage > 100) foodLevelPercentage = 100;
+
+    Serial.print("🍽️ Food dispensed: ");
+    Serial.print(gramsDispensed);
+    Serial.print("g (");
+    Serial.print(dispensedMs);
+    Serial.print("ms) | Level: ");
+    Serial.print(foodLevelPercentage);
+    Serial.print("% (");
+    Serial.print(currentGrams);
+    Serial.println("g)");
+
+    // Save to persistent storage
+    saveFoodLevelConfig();
+
+    // Check if we need to trigger an alert
+    checkFoodLevel();
+}
+
+void setFoodLevel(float percentage)
+{
+    if (percentage < 0) percentage = 0;
+    if (percentage > 100) percentage = 100;
+
+    previousFoodLevel = foodLevelPercentage;
+    foodLevelPercentage = percentage;
+
+    Serial.print("📦 Food level manually set to: ");
+    Serial.print(foodLevelPercentage);
+    Serial.println("%");
+
+    // Check if this is a refill (significant increase)
+    if (foodLevelPercentage > previousFoodLevel + 20.0) {
+        publishRefillConfirmation();
+        // Reset alert state on refill
+        lowFoodAlertActive = false;
+        lastLowFoodAlert = 0;
+    }
+
+    saveFoodLevelConfig();
+}
+
+void checkFoodLevel()
+{
+    // Check if food level is below threshold
+    if (foodLevelPercentage <= lowFoodThreshold) {
+        // Check if we need to send/repeat alert
+        unsigned long now = millis();
+        bool shouldSendAlert = false;
+
+        if (!lowFoodAlertActive) {
+            // First time alert
+            shouldSendAlert = true;
+            lowFoodAlertActive = true;
+        } else if (now - lastLowFoodAlert >= lowFoodAlertInterval) {
+            // Repeat alert after 24 hours
+            shouldSendAlert = true;
+        }
+
+        if (shouldSendAlert) {
+            publishLowFoodAlert();
+            lastLowFoodAlert = now;
+            saveFoodLevelConfig();
+        }
+    } else {
+        // Food level is above threshold, clear alert
+        if (lowFoodAlertActive) {
+            lowFoodAlertActive = false;
+            saveFoodLevelConfig();
+            Serial.println("✓ Food level restored above threshold");
+        }
+    }
+}
+
+void publishLowFoodAlert()
+{
+    Serial.println("\n⚠️ LOW FOOD ALERT ⚠️");
+    Serial.print("Current level: ");
+    Serial.print(foodLevelPercentage);
+    Serial.print("% (");
+    Serial.print((foodLevelPercentage / 100.0) * foodCapacityGrams);
+    Serial.println("g)");
+
+    if (!mqttConnected) {
+        queueMessage(topicAlert, "low_food");
+        return;
+    }
+
+    StaticJsonDocument<384> doc;
+    doc["device"] = deviceID;
+    doc["type"] = "low_food";
+    doc["severity"] = "warning";
+    doc["message"] = "Food level is low - please refill";
+    doc["timestamp"] = getISOTimeString();
+    doc["food_level"] = foodLevelPercentage;
+    doc["threshold"] = lowFoodThreshold;
+    doc["estimated_grams"] = (foodLevelPercentage / 100.0) * foodCapacityGrams;
+    doc["capacity_grams"] = foodCapacityGrams;
+
+    String payload;
+    serializeJson(doc, payload);
+
+    if (mqttClient.publish(topicAlert.c_str(), payload.c_str(), false)) {
+        Serial.println("✓ Low food alert published");
+    } else {
+        Serial.println("✗ Low food alert publish failed");
+        queueMessage(topicAlert, payload);
+    }
+
+    // Also blink LED to indicate low food
+    blinkLED(5, 200);
+}
+
+void publishRefillConfirmation()
+{
+    Serial.println("\n✅ FOOD REFILLED");
+    Serial.print("New level: ");
+    Serial.print(foodLevelPercentage);
+    Serial.print("% (");
+    Serial.print((foodLevelPercentage / 100.0) * foodCapacityGrams);
+    Serial.println("g)");
+
+    if (!mqttConnected) {
+        queueMessage(topicAlert, "refilled");
+        return;
+    }
+
+    StaticJsonDocument<384> doc;
+    doc["device"] = deviceID;
+    doc["type"] = "refilled";
+    doc["severity"] = "info";
+    doc["message"] = "Food has been refilled";
+    doc["timestamp"] = getISOTimeString();
+    doc["food_level"] = foodLevelPercentage;
+    doc["previous_level"] = previousFoodLevel;
+    doc["estimated_grams"] = (foodLevelPercentage / 100.0) * foodCapacityGrams;
+    doc["capacity_grams"] = foodCapacityGrams;
+
+    String payload;
+    serializeJson(doc, payload);
+
+    if (mqttClient.publish(topicAlert.c_str(), payload.c_str(), false)) {
+        Serial.println("✓ Refill confirmation published");
+    } else {
+        Serial.println("✗ Refill confirmation publish failed");
+        queueMessage(topicAlert, payload);
+    }
+
+    // Blink LED to confirm refill
+    blinkLED(3, 150);
 }

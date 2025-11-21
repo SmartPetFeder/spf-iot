@@ -103,19 +103,19 @@
 #include "certs.h"  // Certificate definitions
 #include "config.h"  // WiFi credentials and configuration
 
-// Time definitions
-#define second 1000
-#define minute 60000
-#define hour 3600000
+// Time definitions (in milliseconds)
+#define SECOND_MS 1000
+#define MINUTE_MS 60000
+#define HOUR_MS 3600000
 
 // BLE UUIDs
 #define SERVICE_UUID           "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHAR_UUID_SSID         "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define CHAR_UUID_PASSWORD     "1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e"
 #define CHAR_UUID_MQTT_BROKER  "2d71f5a1-8a4c-4c5e-9f3d-6e8b7c9d0e1f"
-#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2g"
-#define CHAR_UUID_MQTT_USER    "4f93g7c3-ac6e-6e7g-bg5f-8gad9ebe2g3h"
-#define CHAR_UUID_MQTT_PASS    "5ga4h8d4-bd7f-7f8h-ch6g-9hbe0fcf3h4i"
+#define CHAR_UUID_MQTT_PORT    "3e82f6b2-9b5d-5d6f-af4e-7f9c8dad1f2a"
+#define CHAR_UUID_MQTT_USER    "4f93a7c3-ac6e-6e7a-ba5f-8aad9ebe2a3b"
+#define CHAR_UUID_MQTT_PASS    "5aa4b8d4-bd7f-7f8b-cb6a-9bbe0fcf3b4c"
 #define CHAR_UUID_STATUS       "d8de624e-140f-4a22-8594-e2216b84a5f2"
 #define CHAR_UUID_CONTROL      "a3c87500-8ed3-4bdf-8a39-a01bebede295"
 
@@ -242,7 +242,7 @@ bool certificatesLoaded = false;
 String currentCertVersion = "";
 unsigned long certExpiryWarningDays = 30;
 unsigned long lastCertCheck = 0;
-const unsigned long certCheckInterval = 24 * hour;
+const unsigned long certCheckInterval = 24 * HOUR_MS;
 
 // Authentication logging
 struct AuthLog {
@@ -275,11 +275,11 @@ BLECharacteristic* pCharStatus = NULL;
 bool deviceConnected = false;
 bool bleConfigMode = false;
 unsigned long bleConfigStartTime = 0;
-const unsigned long bleConfigTimeout = 5 * minute;
+const unsigned long bleConfigTimeout = 5 * MINUTE_MS;
 
 // NTP
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0;
+const char* ntpServer = NTP_SERVER;
+const long gmtOffset_sec = TIMEZONE_OFFSET;
 const int daylightOffset_sec = 0;
 
 // Statistics
@@ -301,10 +301,6 @@ bool ntpSynced = false;
 unsigned long lastRTCSync = 0;
 const unsigned long rtcSyncInterval = 3600000;  // Sync every hour
 String timeSource = "none";  // "ntp", "rtc", "esp32", or "none"
-
-// Timezone configuration (PST/PDT - adjust as needed)
-const long gmtOffset_sec = -28800;      // PST = UTC-8 hours
-const int daylightOffset_sec = 3600;    // +1 hour for daylight saving
 
 // Function prototypes
 void loadConfiguration();
@@ -564,9 +560,9 @@ class ControlCallbacks: public BLECharacteristicCallbacks {
 void setup()
 {
     Serial.begin(115200);
-    delay(100);
+    delay(5000);
     Serial.println("\n\n========================================");
-    Serial.println("PetFeeder - Secure MQTT with mTLS");
+    Serial.println("PetFeeder - Feeding History Tracking");
     Serial.println("Firmware: " + firmwareVersion);
     Serial.println("========================================");
 
@@ -800,7 +796,7 @@ void loop()
     }
 
     // Auto-dispense (only if no schedules)
-    if (scheduleCount == 0 && millis() - lastFeeding > 12 * hour) {
+    if (scheduleCount == 0 && millis() - lastFeeding > 12 * HOUR_MS) {
         Serial.println("\n*** Auto-dispense ***");
         digitalWrite(ledPin, HIGH);
         dispense(servingTime);
@@ -1342,9 +1338,14 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
         String action = doc["action"] | "";
 
         if (action == "dispense") {
+            String commandId = doc["command_id"] | "";
             int amount = doc["amount"] | servingTime;
+            
             Serial.print("Remote dispense: ");
             Serial.println(amount);
+
+            // Acknowledge command received
+            sendCommandAck(commandId, "received", "Dispensing food");
 
             digitalWrite(ledPin, HIGH);
             dispense(amount);
@@ -1352,17 +1353,38 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
             publishFeeding("remote", amount);
             digitalWrite(ledPin, LOW);
 
+            // Log and send result
+            logCommand("dispense", "success", "Dispensed " + String(amount) + "ms", commandId);
+            
+            StaticJsonDocument<256> result;
+            result["amount"] = amount;
+            result["total_feedings"] = totalFeedings;
+            sendCommandResult(commandId, "success", result);
         } else if (action == "buzz") {
+            String commandId = doc["command_id"] | "";
             Serial.println("Remote buzz");
+            
+            sendCommandAck(commandId, "received", "Buzzing");
             buzz();
+            logCommand("buzz", "success", "Buzz executed", commandId);
+            
+            StaticJsonDocument<256> result;
+            result["message"] = "Buzz completed";
+            sendCommandResult(commandId, "success", result);
 
         } else if (action == "status") {
+            String commandId = doc["command_id"] | "";
             Serial.println("Status requested");
+            
             publishStatus();
+            logCommand("status", "success", "Status published", commandId);
 
         } else if (action == "auth_log") {
+            String commandId = doc["command_id"] | "";
             Serial.println("Auth log requested");
+            
             publishAuthLog("AUTH_LOG_REQUEST", "Manual request");
+            logCommand("auth_log", "success", "Auth log published", commandId);
 
         } else if (action == "set_schedule") {
             String commandId = doc["command_id"] | "";
@@ -1378,16 +1400,16 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 int minute = sched["minute"] | -1;
                 int amount = sched["amount"] | servingTime;
                 String desc = sched["description"] | "";
-
-                // Parse days (IOT-011)
-                uint8_t days = DAY_EVERYDAY;  // Default to all days
+                
+                // IOT-011: Handle days array or default to everyday
+                uint8_t days = DAY_EVERYDAY;  // Default
                 if (sched.containsKey("days")) {
                     JsonArray daysArray = sched["days"];
                     days = dayArrayToBitmask(daysArray);
                 }
 
                 if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-                    addSchedule(hour, minute, amount, days, desc);
+                    addSchedule(hour, minute, amount, days, desc);  // ✅ CORRIGÉ
                     added++;
                 }
             }
@@ -1396,10 +1418,13 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
             result["schedules_added"] = added;
             result["total_schedules"] = scheduleCount;
             sendCommandResult(commandId, "success", result);
+            logCommand("set_schedule", "success", String(added) + " schedules added", commandId);
 
         } else if (action == "get_schedule") {
             String commandId = doc["command_id"] | "";
+            
             publishSchedules();
+            logCommand("get_schedule", "success", String(scheduleCount) + " schedules retrieved", commandId);
 
         } else if (action == "delete_schedule") {
             String commandId = doc["command_id"] | "";
@@ -1412,10 +1437,12 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 result["deleted_index"] = index;
                 result["remaining_schedules"] = scheduleCount;
                 sendCommandResult(commandId, "success", result);
+                logCommand("delete_schedule", "success", "Schedule " + String(index) + " deleted", commandId);
             } else {
                 StaticJsonDocument<256> errorDoc;
                 errorDoc["error"] = "Invalid schedule index";
                 sendCommandResult(commandId, "error", errorDoc);
+                logCommand("delete_schedule", "error", "Invalid index: " + String(index), commandId);
             }
 
         } else if (action == "adjust_serving") {
@@ -1430,6 +1457,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
             result["new_serving"] = servingTime;
             result["delta"] = delta;
             sendCommandResult(commandId, "success", result);
+            logCommand("adjust_serving", "success", "Serving: " + String(prevServing) + " -> " + String(servingTime), commandId);
 
         } else if (action == "firmware_update") {
             String commandId = doc["command_id"] | "";
@@ -1437,36 +1465,29 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 
             if (url.length() > 0) {
                 sendCommandAck(commandId, "received", "OTA update initiated");
+                logCommand("firmware_update", "started", "URL: " + url, commandId);
                 startOTAUpdate(url);
             } else {
                 StaticJsonDocument<256> errorDoc;
                 errorDoc["error"] = "No URL provided";
                 sendCommandResult(commandId, "error", errorDoc);
+                logCommand("firmware_update", "error", "No URL provided", commandId);
             }
 
         } else if (action == "reboot") {
             String commandId = doc["command_id"] | "";
+            
             sendCommandAck(commandId, "success", "Rebooting in 5 seconds");
+            logCommand("reboot", "success", "Device rebooting", commandId);
             delay(5000);
             ESP.restart();
 
-        } else if (action == "get_history") {
-            String commandId = doc["command_id"] | "";
-            publishFeedingHistory();
-
-        } else if (action == "clear_history") {
-            String commandId = doc["command_id"] | "";
-            int prevCount = feedingHistoryCount;
-            clearFeedingHistory();
-
-            StaticJsonDocument<256> result;
-            result["cleared_events"] = prevCount;
-            result["remaining_events"] = feedingHistoryCount;
-            sendCommandResult(commandId, "success", result);
-
         } else {
+            String commandId = doc["command_id"] | "";
             Serial.println("✗ Unknown action");
+            
             publishAlert("error", "Unknown command: " + action);
+            logCommand(action, "error", "Unknown command", commandId);
         }
     }
 
@@ -1479,6 +1500,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 Serial.print("Serving time updated: ");
                 Serial.println(servingTime);
                 publishStatus();
+                logCommand("config_update", "success", "Serving time: " + String(newTime), "");
             }
         }
     }
@@ -1492,9 +1514,11 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 
         if (newRootCA.length() > 0 && newDeviceCert.length() > 0 && newDeviceKey.length() > 0) {
             rotateCertificates(newRootCA, newDeviceCert, newDeviceKey);
+            logCommand("cert_update", "success", "Certificates rotated", "");
         } else {
             Serial.println("✗ Incomplete certificate data");
             publishAlert("error", "Certificate update failed - incomplete data");
+            logCommand("cert_update", "error", "Incomplete certificate data", "");
         }
     }
 }
