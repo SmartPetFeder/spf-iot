@@ -1,0 +1,69 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3.12-management
+    container_name: rabbitmq-petfeeder
+    ports:
+      - "1883:1883"
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    command: >
+      bash -c "
+      rabbitmq-plugins enable rabbitmq_mqtt rabbitmq_management &&
+      rabbitmq-server
+      "
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - petfeeder-network
+
+  # Optional: Add a simple web dashboard
+  mqtt-explorer:
+    image: smeagolworms4/mqtt-explorer
+    container_name: mqtt-explorer
+    ports:
+      - "4000:4000"
+    environment:
+      HTTP_PORT: 4000
+    restart: unless-stopped
+    networks:
+      - petfeeder-network
+
+  # Python Test Runner
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: petfeeder-tests
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      DEVICE_ID: "60-E9-AA-13-2F-A5"
+      DEVICE_IP: "172.20.10.7"
+      MQTT_BROKER: "9f2398f072e04f559e2b3336994f61ae.s1.eu.hivemq.cloud"
+      MQTT_PORT: 8883
+      MQTT_USER: "petfeeder-cindy"
+      MQTT_PASS: "Petfeeder1"
+      PYTHONUNBUFFERED: 1
+    volumes:
+      - ./tests:/app/tests
+      - ./reports:/app/reports
+    networks:
+      - petfeeder-network
+    command: tail -f /dev/null
+
+volumes:
+  rabbitmq_data:
+    driver: local
+
+networks:
+  petfeeder-network:
+    driver: bridge

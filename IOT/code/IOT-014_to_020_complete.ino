@@ -176,9 +176,9 @@
 // Hardware pins
 Servo servo;
 const int servoPin = 9;
-const int buttonDispensePin = 5;
-const int buttonMinusPin = 6;
-const int buttonPlusPin = 7;
+const int buttonDispensePin = 7;
+const int buttonPlusPin = 5;
+const int buttonMinusPin = 3;
 const int ledPin = 13;
 
 // Servo parameters
